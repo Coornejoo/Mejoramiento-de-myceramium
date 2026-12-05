@@ -51,6 +51,10 @@ pub struct GameSprites {
     pub npc_beetle: Handle<Image>,
     pub npc_worm: Handle<Image>,
     pub npc_owl: Handle<Image>,
+    pub ui_parchment_page: Handle<Image>,
+    pub ui_parchment_bubble: Handle<Image>,
+    pub ui_wood_plaque: Handle<Image>,
+    pub ui_wood_tray: Handle<Image>,
 }
 
 pub fn load_game_sprites_system(mut commands: Commands, asset_server: Res<AssetServer>) {
@@ -89,6 +93,10 @@ pub fn load_game_sprites_system(mut commands: Commands, asset_server: Res<AssetS
         npc_beetle: asset_server.load("sprites/npc_beetle.png"),
         npc_worm: asset_server.load("sprites/npc_worm.png"),
         npc_owl: asset_server.load("sprites/npc_owl.png"),
+        ui_parchment_page: asset_server.load("ui/parchment_page.png"),
+        ui_parchment_bubble: asset_server.load("ui/parchment_bubble.png"),
+        ui_wood_plaque: asset_server.load("ui/wood_plaque.png"),
+        ui_wood_tray: asset_server.load("ui/wood_tray.png"),
     });
 }
 

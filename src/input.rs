@@ -572,18 +572,22 @@ pub fn draw_interaction_gizmos_system(
     network: Res<MycelialNetwork>,
     soil: Res<SoilGrid>,
 ) {
-    let pulse = (time.elapsed_secs() * 5.0).sin() * 2.0;
+    let pulse = (time.elapsed_secs() * 3.4).sin() * 1.5;
 
-    // Anillo sutil en los nodos Arbol no conectados para guiar visualmente al jugador
+    // Arcos sutiles de pergamino en Arbol no conectado
     for tree in &network.trees {
         if network.degree(tree.node_idx) == 0
             && let Some(Some(node)) = network.nodes.get(tree.node_idx)
         {
-            gizmos.circle_2d(
-                Isometry2d::from_translation(node.pos),
-                23.0 + pulse,
-                Color::LinearRgba(LinearRgba::new(0.85, 1.55, 0.70, 0.75)),
-            );
+            for k in 0..4 {
+                let ang = time.elapsed_secs() * 0.4 + k as f32 * std::f32::consts::FRAC_PI_2;
+                gizmos.arc_2d(
+                    Isometry2d::new(node.pos, Rot2::radians(ang)),
+                    0.70,
+                    23.0 + pulse,
+                    Color::srgba(0.76, 0.84, 0.58, 0.56),
+                );
+            }
         }
     }
 
@@ -593,7 +597,7 @@ pub fn draw_interaction_gizmos_system(
         gizmos.circle_2d(
             Isometry2d::from_translation(node.pos),
             22.0 + pulse * 0.6,
-            Color::LinearRgba(LinearRgba::new(1.5, 2.2, 2.0, 0.9)),
+            Color::srgba(0.92, 0.82, 0.56, 0.88),
         );
     }
 

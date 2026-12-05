@@ -241,7 +241,7 @@ pub fn draw_organ_and_deposit_overlays_system(
         }
     }
 
-    // Beacons suaves de guia inicial sobre los dos primeros depositos hasta completar Hito 1
+    // Arcos sutiles de brujula botánica en depositos iniciales hasta completar Hito 1
     if !milestones.extracted_w_and_n {
         for idx in 0..2usize {
             let connected = network.nodes.iter().flatten().any(|n| {
@@ -249,17 +249,19 @@ pub fn draw_organ_and_deposit_overlays_system(
             });
             if !connected && let Some(dep) = soil.deposits.get(idx) {
                 let col = match dep.kind {
-                    DepositKind::Water => Color::LinearRgba(LinearRgba::new(0.45, 1.45, 2.2, 0.58)),
-                    DepositKind::Nitrogen => {
-                        Color::LinearRgba(LinearRgba::new(0.35, 2.1, 1.7, 0.58))
-                    }
-                    DepositKind::Minerals => Color::LinearRgba(LinearRgba::new(1.8, 0.7, 2.3, 0.58)),
+                    DepositKind::Water => Color::srgba(0.68, 0.80, 0.86, 0.46),
+                    DepositKind::Nitrogen => Color::srgba(0.84, 0.76, 0.54, 0.46),
+                    DepositKind::Minerals => Color::srgba(0.76, 0.66, 0.82, 0.46),
                 };
-                gizmos.circle_2d(
-                    Isometry2d::from_translation(dep.pos),
-                    dep.radius + 7.0 + pulse,
-                    col,
-                );
+                for k in 0..4 {
+                    let ang = t * 0.35 + k as f32 * std::f32::consts::FRAC_PI_2;
+                    gizmos.arc_2d(
+                        Isometry2d::new(dep.pos, Rot2::radians(ang)),
+                        0.72,
+                        dep.radius + 7.0 + pulse * 0.7,
+                        col,
+                    );
+                }
             }
         }
     }

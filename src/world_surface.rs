@@ -9,7 +9,7 @@ use bevy::{
 use crate::network::MycelialNetwork;
 use crate::render::GameSprites;
 use crate::seasons::{Season, SeasonState};
-use crate::soil::{WORLD_H, WORLD_W, hash_u32, surface_y_at, tree_positions};
+use crate::soil::{WORLD_H, WORLD_W, fbm_2d, hash_u32, surface_y_at, tree_positions};
 
 #[derive(Component, Clone, Copy)]
 pub enum SeasonalTintLayer {
@@ -84,12 +84,12 @@ pub fn setup_surface_world_system(
     sky_mesh.insert_attribute(
         Mesh::ATTRIBUTE_COLOR,
         vec![
-            [0.011, 0.020, 0.044, 1.0],
-            [0.011, 0.020, 0.044, 1.0],
-            [0.024, 0.054, 0.086, 1.0],
-            [0.024, 0.054, 0.086, 1.0],
-            [0.050, 0.110, 0.120, 1.0],
-            [0.050, 0.110, 0.120, 1.0],
+            [0.022, 0.036, 0.056, 1.0],
+            [0.022, 0.036, 0.056, 1.0],
+            [0.044, 0.078, 0.092, 1.0],
+            [0.044, 0.078, 0.092, 1.0],
+            [0.088, 0.128, 0.118, 1.0],
+            [0.088, 0.128, 0.118, 1.0],
         ],
     );
     sky_mesh.insert_indices(Indices::U32(vec![0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5]));
@@ -125,10 +125,10 @@ pub fn setup_surface_world_system(
         Transform::from_xyz(0.0, 0.0, -8.5),
     ));
 
-    // Haces tenues de luz filtrandose por la copa del bosque
+    // Niebla suave rasante sobre el valle del horizonte
     commands.spawn((
         SeasonalTintLayer::LightShafts,
-        Mesh2d(meshes.add(build_light_shafts_mesh())),
+        Mesh2d(meshes.add(build_horizon_mist_mesh())),
         MeshMaterial2d(shafts_mat),
         Transform::from_xyz(0.0, 0.0, -6.2),
     ));
@@ -330,28 +330,28 @@ pub fn update_surface_world_system(
             Vec3::new(0.95, 1.10, 1.05),
             Vec3::new(0.96, 1.20, 0.96),
             Vec3::new(0.98, 1.05, 0.98),
-            LinearRgba::new(0.55, 0.85, 0.88, 0.06),
+            LinearRgba::new(0.68, 0.85, 0.82, 0.14),
         ),
         Season::Summer => (
             Vec3::new(1.42, 1.18, 0.92),
             Vec3::new(1.24, 1.14, 0.86),
             Vec3::new(1.24, 1.30, 0.80),
             Vec3::new(1.12, 1.10, 0.86),
-            LinearRgba::new(1.15, 0.95, 0.45, 0.09),
+            LinearRgba::new(1.05, 0.88, 0.56, 0.12),
         ),
         Season::Autumn => (
             Vec3::new(1.68, 0.96, 0.76),
             Vec3::new(1.45, 0.86, 0.70),
             Vec3::new(1.88, 0.86, 0.46),
             Vec3::new(1.36, 0.82, 0.54),
-            LinearRgba::new(1.10, 0.65, 0.35, 0.07),
+            LinearRgba::new(0.98, 0.72, 0.48, 0.14),
         ),
         Season::Winter => (
             Vec3::new(1.18, 1.36, 1.62),
             Vec3::new(1.08, 1.24, 1.48),
             Vec3::new(1.75, 1.88, 2.12),
             Vec3::new(0.86, 0.95, 1.18),
-            LinearRgba::new(0.65, 0.82, 1.08, 0.05),
+            LinearRgba::new(0.74, 0.86, 1.02, 0.18),
         ),
     };
 
@@ -545,8 +545,8 @@ fn build_surface_moss_mesh() -> Mesh {
 
 
 fn build_distant_forest_mesh() -> Mesh {
-    let steps = 140usize;
-    let half_w = WORLD_W * 0.5 + 120.0;
+    let steps = 192usize;
+    let half_w = WORLD_W * 0.5 + 140.0;
     let mut positions = Vec::with_capacity((steps + 1) * 2);
     let mut colors = Vec::with_capacity((steps + 1) * 2);
     let mut indices = Vec::with_capacity(steps * 6);
@@ -554,16 +554,17 @@ fn build_distant_forest_mesh() -> Mesh {
     for i in 0..=steps {
         let u = i as f32 / steps as f32;
         let x = -half_w + u * half_w * 2.0;
-        let crown = ((x * 0.024 + 0.4).sin().abs()) * 42.0
-            + ((x * 0.071 - 1.1).cos().abs()) * 24.0
-            + 68.0;
-        let top_y = surface_y_at(x) + crown + (x * 0.0028 + 0.8).sin() * 34.0;
-        let bot_y = surface_y_at(x) - 10.0;
+        // Cresta organica multicapa con ruido FBM y copas amplias irregulares (sin dientes de sierra)
+        let ridge = fbm_2d(x * 0.0024, 1.9, 911) * 86.0 + fbm_2d(x * 0.0095, 4.3, 977) * 44.0;
+        let canopy_lobe =
+            ((fbm_2d(x * 0.017, 7.1, 631) - 0.38).max(0.0)) * 92.0;
+        let top_y = surface_y_at(x) + 34.0 + ridge + canopy_lobe;
+        let bot_y = surface_y_at(x) - 12.0;
 
         positions.push([x, top_y, 0.0]);
         positions.push([x, bot_y, 0.0]);
-        colors.push([0.018, 0.042, 0.056, 1.0]);
-        colors.push([0.012, 0.026, 0.036, 1.0]);
+        colors.push([0.024, 0.052, 0.062, 1.0]);
+        colors.push([0.016, 0.032, 0.038, 1.0]);
 
         if i < steps {
             let base = (i * 2) as u32;
@@ -581,32 +582,28 @@ fn build_distant_forest_mesh() -> Mesh {
     mesh
 }
 
-fn build_light_shafts_mesh() -> Mesh {
-    let mut positions = Vec::new();
-    let mut colors = Vec::new();
-    let mut indices = Vec::new();
-    let xs = [-840.0_f32, -410.0, -40.0, 320.0, 740.0];
-    for (i, &bx) in xs.iter().enumerate() {
-        let half_top = 42.0;
-        let half_bot = 115.0;
-        let top_y = 920.0;
-        let bot_y = surface_y_at(bx) - 12.0;
-        let slant = 120.0;
-        let base = (i * 4) as u32;
+fn build_horizon_mist_mesh() -> Mesh {
+    let steps = 96usize;
+    let half_w = WORLD_W * 0.5 + 140.0;
+    let mut positions = Vec::with_capacity((steps + 1) * 2);
+    let mut colors = Vec::with_capacity((steps + 1) * 2);
+    let mut indices = Vec::with_capacity(steps * 6);
 
-        positions.extend_from_slice(&[
-            [bx - slant - half_top, top_y, 0.0],
-            [bx - slant + half_top, top_y, 0.0],
-            [bx - half_bot, bot_y, 0.0],
-            [bx + half_bot, bot_y, 0.0],
-        ]);
-        colors.extend_from_slice(&[
-            [1.0, 1.0, 1.0, 0.45],
-            [1.0, 1.0, 1.0, 0.45],
-            [1.0, 1.0, 1.0, 0.0],
-            [1.0, 1.0, 1.0, 0.0],
-        ]);
-        indices.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+    for i in 0..=steps {
+        let u = i as f32 / steps as f32;
+        let x = -half_w + u * half_w * 2.0;
+        let sy = surface_y_at(x);
+        let mist_h = 120.0 + fbm_2d(x * 0.004, 2.5, 409) * 65.0;
+
+        positions.push([x, sy + mist_h, 0.0]);
+        positions.push([x, sy - 6.0, 0.0]);
+        colors.push([1.0, 1.0, 1.0, 0.0]);
+        colors.push([1.0, 1.0, 1.0, 0.82]);
+
+        if i < steps {
+            let base = (i * 2) as u32;
+            indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+        }
     }
 
     let mut mesh = Mesh::new(
