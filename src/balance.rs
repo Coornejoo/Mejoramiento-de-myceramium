@@ -16,6 +16,8 @@ pub struct Balance {
     pub trees: TreesBalance,
     pub extraction: ExtractionBalance,
     pub economy: EconomyBalance,
+    pub seasons: SeasonsBalance,
+    pub organs: OrgansBalance,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +98,29 @@ pub struct EconomyBalance {
     pub initial_w: f32,
     pub initial_n: f32,
     pub initial_c: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeasonsBalance {
+    pub duration_secs: f32,
+    pub spring_w_recharge_per_sec: f32,
+    pub summer_evap_per_sec: f32,
+    pub summer_c_max_mult: f32,
+    pub autumn_c_max_mult: f32,
+    pub autumn_litter_mult: f32,
+    pub winter_c_max_mult: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrgansBalance {
+    pub esclerocio_extra_n: f32,
+    pub esclerocio_volume: f32,
+    pub esclerocio_cap_mult: f32,
+    pub osmotico_extra_n: f32,
+    pub osmotico_pump: f32,
+    pub osmotico_c_cost: f32,
 }
 
 impl Default for WorldBalance {
@@ -192,6 +217,33 @@ impl Default for EconomyBalance {
     }
 }
 
+impl Default for SeasonsBalance {
+    fn default() -> Self {
+        Self {
+            duration_secs: 36.0,
+            spring_w_recharge_per_sec: 0.75,
+            summer_evap_per_sec: 0.30,
+            summer_c_max_mult: 1.35,
+            autumn_c_max_mult: 0.85,
+            autumn_litter_mult: 2.5,
+            winter_c_max_mult: 0.08,
+        }
+    }
+}
+
+impl Default for OrgansBalance {
+    fn default() -> Self {
+        Self {
+            esclerocio_extra_n: 16.0,
+            esclerocio_volume: 65.0,
+            esclerocio_cap_mult: 3.2,
+            osmotico_extra_n: 20.0,
+            osmotico_pump: 5.8,
+            osmotico_c_cost: 0.55,
+        }
+    }
+}
+
 impl Default for Balance {
     fn default() -> Self {
         Self {
@@ -202,6 +254,8 @@ impl Default for Balance {
             trees: TreesBalance::default(),
             extraction: ExtractionBalance::default(),
             economy: EconomyBalance::default(),
+            seasons: SeasonsBalance::default(),
+            organs: OrgansBalance::default(),
         }
     }
 }
@@ -250,7 +304,7 @@ impl BalanceToast {
 
 pub fn hot_reload_balance_system(
     keys: Res<ButtonInput<KeyCode>>,
-    time: Res<Time>,
+    time: Res<Time<Real>>,
     mut balance: ResMut<Balance>,
     mut toast: ResMut<BalanceToast>,
 ) {

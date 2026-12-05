@@ -79,3 +79,20 @@ min_segment_px = 36.0
 initial_w = 50.0
 initial_n = 58.0
 initial_c = 45.0
+
+[seasons]
+duration_secs = 36.0
+spring_w_recharge_per_sec = 0.75
+summer_evap_per_sec = 0.30
+summer_c_max_mult = 1.35
+autumn_c_max_mult = 0.85
+autumn_litter_mult = 2.5
+winter_c_max_mult = 0.08
+
+[organs]
+esclerocio_extra_n = 16.0
+esclerocio_volume = 65.0
+esclerocio_cap_mult = 3.2
+osmotico_extra_n = 20.0
+osmotico_pump = 5.8
+osmotico_c_cost = 0.55

@@ -12,6 +12,40 @@ use crate::soil::{
     organic_bezier_points, root_start_pos,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BuildTool {
+    #[default]
+    Union,
+    Esclerocio,
+    CorazonOsmotico,
+}
+
+impl BuildTool {
+    pub fn extra_cost_n(self, balance: &Balance) -> f32 {
+        match self {
+            BuildTool::Union => 0.0,
+            BuildTool::Esclerocio => balance.organs.esclerocio_extra_n,
+            BuildTool::CorazonOsmotico => balance.organs.osmotico_extra_n,
+        }
+    }
+
+    pub fn target_node_kind(self) -> NodeKind {
+        match self {
+            BuildTool::Union => NodeKind::Union,
+            BuildTool::Esclerocio => NodeKind::Esclerocio,
+            BuildTool::CorazonOsmotico => NodeKind::CorazonOsmotico,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BuildTool::Union => "Union",
+            BuildTool::Esclerocio => "Bulbo Esclerocio",
+            BuildTool::CorazonOsmotico => "Corazon Osmotico",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveDrag {
     pub source_node: usize,
@@ -32,6 +66,9 @@ pub struct InteractionState {
     pub hovered_edge: Option<usize>,
     pub pan_world_anchor: Option<Vec2>,
     pub zoom_target: f32,
+    pub tool: BuildTool,
+    pub speed_multiplier: f32,
+    pub paused: bool,
 }
 
 impl Default for InteractionState {
@@ -42,12 +79,16 @@ impl Default for InteractionState {
             hovered_edge: None,
             pan_world_anchor: None,
             zoom_target: 1.05,
+            tool: BuildTool::Union,
+            speed_multiplier: 1.0,
+            paused: false,
         }
     }
 }
 
 pub fn camera_controls_system(
-    time: Res<Time>,
+    time: Res<Time<Real>>,
+    mut vtime: ResMut<Time<Virtual>>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut wheel_events: MessageReader<MouseWheel>,
@@ -64,6 +105,27 @@ pub fn camera_controls_system(
         .ctx_mut()
         .map(|ctx| ctx.egui_wants_keyboard_input())
         .unwrap_or(false);
+
+    if !ui_wants_keyboard {
+        if keys.just_pressed(KeyCode::Digit1) {
+            state.tool = BuildTool::Union;
+        } else if keys.just_pressed(KeyCode::Digit2) {
+            state.tool = BuildTool::Esclerocio;
+        } else if keys.just_pressed(KeyCode::Digit3) {
+            state.tool = BuildTool::CorazonOsmotico;
+        }
+
+        if keys.just_pressed(KeyCode::Space) {
+            state.paused = !state.paused;
+        }
+    }
+
+    if state.paused {
+        vtime.pause();
+    } else {
+        vtime.unpause();
+        vtime.set_relative_speed(state.speed_multiplier);
+    }
 
     let Ok((camera, cam_gtf, mut cam_tf, mut projection)) = cam_q.single_mut() else {
         return;
@@ -113,10 +175,10 @@ pub fn camera_controls_system(
             cam_tf.translation.x += step.x;
             cam_tf.translation.y += step.y;
         }
-        if keys.just_pressed(KeyCode::Home) || keys.just_pressed(KeyCode::Space) {
+        if keys.just_pressed(KeyCode::Home) || keys.just_pressed(KeyCode::KeyC) {
             let r = root_start_pos();
-            cam_tf.translation.x = r.x;
-            cam_tf.translation.y = r.y + 40.0;
+            cam_tf.translation.x = r.x + 40.0;
+            cam_tf.translation.y = r.y + 65.0;
             state.zoom_target = 1.05;
         }
     }
@@ -196,7 +258,9 @@ pub fn network_input_system(
     // 1. Iniciar trazado con clic izquierdo desde cualquier nodo existente
     if mouse_buttons.just_pressed(MouseButton::Left) && !ui_wants_pointer {
         if let Some(src_idx) = state.hovered_node {
-            if let Some(drag) = evaluate_drag(src_idx, cursor_world, &network, &soil, &balance) {
+            if let Some(drag) =
+                evaluate_drag(src_idx, cursor_world, state.tool, &network, &soil, &balance)
+            {
                 state.drag = Some(drag);
             }
         }
@@ -205,14 +269,28 @@ pub fn network_input_system(
     // 2. Actualizar curva de previsualizacion mientras se arrastra
     if mouse_buttons.pressed(MouseButton::Left) {
         if let Some(src_idx) = state.drag.as_ref().map(|d| d.source_node) {
-            state.drag = evaluate_drag(src_idx, cursor_world, &network, &soil, &balance);
+            state.drag = evaluate_drag(src_idx, cursor_world, state.tool, &network, &soil, &balance);
         }
     }
 
-    // 3. Soltar clic izquierdo: confirmar creacion de nodo/arista si es valida
+    // 3. Soltar clic izquierdo: evolucionar nodo Union si fue clic corto sobre el mismo nodo,
+    //    o confirmar creacion de nuevo nodo/arista si el arrastre es valido.
     if mouse_buttons.just_released(MouseButton::Left) {
         if let Some(drag) = state.drag.take() {
-            if drag.path_check.valid && drag.can_afford && !drag.already_connected {
+            let clicked_same_node = network
+                .nodes
+                .get(drag.source_node)
+                .and_then(|s| s.as_ref())
+                .map(|n| n.pos.distance(cursor_world) <= 22.0)
+                .unwrap_or(false);
+
+            if clicked_same_node && state.tool != BuildTool::Union {
+                let target_kind = state.tool.target_node_kind();
+                match network.upgrade_union_node(drag.source_node, target_kind, &balance) {
+                    Ok(()) => toast.push(format!("Nodo evolucionado a {}", state.tool.label()), false),
+                    Err(msg) => toast.push(msg, true),
+                }
+            } else if drag.path_check.valid && drag.can_afford && !drag.already_connected {
                 if network.spend_nitrogen(drag.source_node, drag.cost_n) {
                     let ppm = balance.world.pixels_per_meter.max(1.0);
                     let length_m = (drag.path_check.length_px / ppm).max(0.2);
@@ -228,13 +306,14 @@ pub fn network_input_system(
                             ppm,
                         )
                     } else {
-                        network.add_node(
-                            drag.target_world,
-                            NodeKind::Union,
-                            Stock::default(),
-                            10.0,
-                            ppm,
-                        )
+                        let (kind, volume) = match state.tool {
+                            BuildTool::Union => (NodeKind::Union, 10.0),
+                            BuildTool::Esclerocio => {
+                                (NodeKind::Esclerocio, balance.organs.esclerocio_volume)
+                            }
+                            BuildTool::CorazonOsmotico => (NodeKind::CorazonOsmotico, 18.0),
+                        };
+                        network.add_node(drag.target_world, kind, Stock::default(), volume, ppm)
                     };
 
                     network.add_edge(
@@ -265,13 +344,13 @@ pub fn network_input_system(
 fn evaluate_drag(
     source_node: usize,
     cursor_world: Vec2,
+    tool: BuildTool,
     network: &MycelialNetwork,
     soil: &SoilGrid,
     balance: &Balance,
 ) -> Option<ActiveDrag> {
     let src_pos = network.nodes.get(source_node)?.as_ref()?.pos;
 
-    // Iman hacia nodos existentes (excepto el mismo origen)
     let snap_node = network
         .find_nearest_node(cursor_world, 30.0)
         .filter(|&idx| idx != source_node);
@@ -280,7 +359,6 @@ fn evaluate_drag(
         .map(|dst| network.has_edge_between(source_node, dst))
         .unwrap_or(false);
 
-    // Si no imanta a nodo, revisar si cae sobre un deposito activo
     let snap_deposit = if snap_node.is_none() {
         soil.deposit_at(cursor_world)
     } else {
@@ -314,8 +392,14 @@ fn evaluate_drag(
         allow_surface_end,
     );
 
-    let cost_n = (path_check.weighted_hardness_meters * balance.economy.build_cost_n_per_meter)
+    let base_cost = (path_check.weighted_hardness_meters * balance.economy.build_cost_n_per_meter)
         .max(balance.economy.min_build_cost_n);
+    let extra_cost = if snap_node.is_none() && snap_deposit.is_none() {
+        tool.extra_cost_n(balance)
+    } else {
+        0.0
+    };
+    let cost_n = base_cost + extra_cost;
     let can_afford = network.total_nitrogen() + 1e-4 >= cost_n;
 
     Some(ActiveDrag {
@@ -333,7 +417,7 @@ fn evaluate_drag(
 
 pub fn draw_interaction_gizmos_system(
     mut gizmos: Gizmos,
-    time: Res<Time>,
+    time: Res<Time<Real>>,
     state: Res<InteractionState>,
     network: Res<MycelialNetwork>,
     soil: Res<SoilGrid>,
@@ -353,7 +437,6 @@ pub fn draw_interaction_gizmos_system(
         }
     }
 
-    // Resaltar nodo bajo el cursor
     if let Some(node_idx) = state.hovered_node
         && let Some(Some(node)) = network.nodes.get(node_idx)
     {
@@ -364,7 +447,6 @@ pub fn draw_interaction_gizmos_system(
         );
     }
 
-    // Resaltar arista bajo el cursor (lista para podar con clic derecho)
     if let Some(edge_idx) = state.hovered_edge
         && let Some(edge) = network.edges.get(edge_idx)
     {
@@ -375,7 +457,6 @@ pub fn draw_interaction_gizmos_system(
         );
     }
 
-    // Curva de previsualizacion al arrastrar una nueva hifa
     if let Some(drag) = &state.drag {
         let valid = drag.path_check.valid && drag.can_afford && !drag.already_connected;
         let col = if valid {
@@ -390,7 +471,6 @@ pub fn draw_interaction_gizmos_system(
 
         draw_bezier_gizmo(&mut gizmos, drag.preview_pts, col);
 
-        // Circulo en el punto destino o deposito imantado
         let ring_r = if let Some(dep_idx) = drag.snap_deposit {
             soil.deposits
                 .get(dep_idx)

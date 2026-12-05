@@ -15,6 +15,7 @@ use crate::soil::{DepositKind, SoilGrid, eval_cubic_bezier, eval_cubic_bezier_ta
 
 /// Sprites HD procesados por `agent-sprite-forge` (`assets/sprites/*.png`).
 #[derive(Resource, Clone)]
+#[allow(dead_code)]
 pub struct GameSprites {
     pub tree_oak: Handle<Image>,
     pub tree_willow_dry: Handle<Image>,
@@ -23,14 +24,22 @@ pub struct GameSprites {
     pub node_union: Handle<Image>,
     pub node_extractor_w: Handle<Image>,
     pub node_extractor_n: Handle<Image>,
+    pub node_esclerocio: Handle<Image>,
+    pub node_osmotico: Handle<Image>,
+    pub node_valvula: Handle<Image>,
+    pub node_carnivoro: Handle<Image>,
     pub collar_root: Handle<Image>,
     pub deposit_water: Handle<Image>,
     pub deposit_nitrogen: Handle<Image>,
+    pub deposit_mineral: Handle<Image>,
     pub rock_boulder_a: Handle<Image>,
     pub rock_boulder_b: Handle<Image>,
     pub flora_fern: Handle<Image>,
     pub flora_mushrooms: Handle<Image>,
     pub flora_moss_rock: Handle<Image>,
+    pub pest_nematode: Handle<Image>,
+    pub mother_tree_heart: Handle<Image>,
+    pub icon_spore_essence: Handle<Image>,
 }
 
 pub fn load_game_sprites_system(mut commands: Commands, asset_server: Res<AssetServer>) {
@@ -42,16 +51,30 @@ pub fn load_game_sprites_system(mut commands: Commands, asset_server: Res<AssetS
         node_union: asset_server.load("sprites/node_union.png"),
         node_extractor_w: asset_server.load("sprites/node_extractor_w.png"),
         node_extractor_n: asset_server.load("sprites/node_extractor_n.png"),
+        node_esclerocio: asset_server.load("sprites/node_esclerocio.png"),
+        node_osmotico: asset_server.load("sprites/node_osmotico.png"),
+        node_valvula: asset_server.load("sprites/node_valvula.png"),
+        node_carnivoro: asset_server.load("sprites/node_carnivoro.png"),
         collar_root: asset_server.load("sprites/collar_root.png"),
         deposit_water: asset_server.load("sprites/deposit_water.png"),
         deposit_nitrogen: asset_server.load("sprites/deposit_nitrogen.png"),
+        deposit_mineral: asset_server.load("sprites/deposit_mineral.png"),
         rock_boulder_a: asset_server.load("sprites/rock_boulder_a.png"),
         rock_boulder_b: asset_server.load("sprites/rock_boulder_b.png"),
         flora_fern: asset_server.load("sprites/flora_fern.png"),
         flora_mushrooms: asset_server.load("sprites/flora_mushrooms.png"),
         flora_moss_rock: asset_server.load("sprites/flora_moss_rock.png"),
+        pest_nematode: asset_server.load("sprites/pest_nematode.png"),
+        mother_tree_heart: asset_server.load("sprites/mother_tree_heart.png"),
+        icon_spore_essence: asset_server.load("sprites/icon_spore_essence.png"),
     });
 }
+
+#[derive(Component)]
+pub struct NodeSpriteMarker;
+
+#[derive(Component)]
+pub struct NodeHaloMarker;
 
 #[derive(ShaderType, Debug, Clone, Copy)]
 pub struct HyphaUniform {
@@ -88,6 +111,7 @@ struct NodeVisual {
     halo_entity: Entity,
     halo_material: Handle<ColorMaterial>,
     halo_radius: f32,
+    rendered_kind: NodeKind,
 }
 
 #[derive(Resource, Default)]
@@ -95,6 +119,18 @@ pub struct NetworkRenderCache {
     edges: HashMap<u32, EdgeVisual>,
     nodes: HashMap<u32, NodeVisual>,
     unit_circle: Option<Handle<Mesh>>,
+}
+
+impl NetworkRenderCache {
+    pub fn clear_all(&mut self, commands: &mut Commands) {
+        for (_, vis) in self.edges.drain() {
+            commands.entity(vis.entity).despawn();
+        }
+        for (_, vis) in self.nodes.drain() {
+            commands.entity(vis.sprite_entity).despawn();
+            commands.entity(vis.halo_entity).despawn();
+        }
+    }
 }
 
 /// Colores HDR (> 1.0) para que los pulsos de nutrientes activen el Bloom nativo de Bevy.
@@ -164,8 +200,11 @@ pub fn sync_network_render_system(
     mut meshes: ResMut<Assets<Mesh>>,
     mut hypha_mats: ResMut<Assets<HyphaMaterial>>,
     mut color_mats: ResMut<Assets<ColorMaterial>>,
-    mut sprite_q: Query<(&mut Transform, &mut Sprite), Without<Mesh2d>>,
-    mut halo_tf_q: Query<&mut Transform, With<Mesh2d>>,
+    mut sprite_q: Query<
+        (&mut Transform, &mut Sprite),
+        (With<NodeSpriteMarker>, Without<NodeHaloMarker>),
+    >,
+    mut halo_tf_q: Query<&mut Transform, (With<NodeHaloMarker>, Without<NodeSpriteMarker>)>,
 ) {
     let elapsed = time.elapsed_secs();
     let unit_circle = cache
@@ -254,10 +293,16 @@ pub fn sync_network_render_system(
         let tint = node_sprite_tint(node.kind, node.hibernated, &network);
         let halo_col = node_halo_color(node.kind, node.hibernated, &network, &soil);
 
-        if let Some(vis) = cache.nodes.get(&node.id) {
+        if let Some(vis) = cache.nodes.get_mut(&node.id) {
             if let Ok((mut tf, mut sp)) = sprite_q.get_mut(vis.sprite_entity) {
                 tf.scale = Vec3::splat(pulse);
                 sp.color = tint;
+                if vis.rendered_kind != node.kind {
+                    sp.image = img;
+                    sp.custom_size = Some(size);
+                    vis.halo_radius = halo_r;
+                    vis.rendered_kind = node.kind;
+                }
             }
             if let Some(mut mat) = color_mats.get_mut(&vis.halo_material) {
                 mat.color = Color::LinearRgba(halo_col);
@@ -268,6 +313,7 @@ pub fn sync_network_render_system(
         } else {
             let sprite_entity = commands
                 .spawn((
+                    NodeSpriteMarker,
                     Sprite {
                         image: img,
                         color: tint,
@@ -281,6 +327,7 @@ pub fn sync_network_render_system(
             let halo_mat = color_mats.add(ColorMaterial::from_color(Color::LinearRgba(halo_col)));
             let halo_entity = commands
                 .spawn((
+                    NodeHaloMarker,
                     Mesh2d(unit_circle.clone()),
                     MeshMaterial2d(halo_mat.clone()),
                     Transform::from_xyz(node.pos.x, node.pos.y, 2.0)
@@ -295,6 +342,7 @@ pub fn sync_network_render_system(
                     halo_entity,
                     halo_material: halo_mat,
                     halo_radius: halo_r,
+                    rendered_kind: node.kind,
                 },
             );
         }
@@ -319,6 +367,8 @@ fn node_sprite_spec(
     match kind {
         NodeKind::Raiz => (sprites.node_root.clone(), Vec2::new(56.0, 58.0), 25.0),
         NodeKind::Union => (sprites.node_union.clone(), Vec2::new(30.0, 30.0), 13.0),
+        NodeKind::Esclerocio => (sprites.node_esclerocio.clone(), Vec2::new(46.0, 45.0), 22.0),
+        NodeKind::CorazonOsmotico => (sprites.node_osmotico.clone(), Vec2::new(38.0, 54.0), 22.0),
         NodeKind::Extractor { deposit_idx } => match soil.deposits.get(deposit_idx).map(|d| d.kind) {
             Some(DepositKind::Water) => {
                 (sprites.node_extractor_w.clone(), Vec2::new(38.0, 48.0), 19.0)
@@ -336,7 +386,10 @@ fn node_sprite_tint(kind: NodeKind, hibernated: bool, network: &MycelialNetwork)
         return Color::srgba(0.45, 0.48, 0.54, 0.88);
     }
     match kind {
-        NodeKind::Raiz => Color::LinearRgba(LinearRgba::new(1.18, 1.12, 1.02, 1.0)),
+        NodeKind::Raiz | NodeKind::Esclerocio => {
+            Color::LinearRgba(LinearRgba::new(1.18, 1.12, 1.02, 1.0))
+        }
+        NodeKind::CorazonOsmotico => Color::LinearRgba(LinearRgba::new(1.06, 1.18, 1.28, 1.0)),
         NodeKind::Arbol { tree_idx } => {
             let h = network
                 .trees
@@ -362,6 +415,8 @@ fn node_halo_color(
     }
     match kind {
         NodeKind::Raiz => LinearRgba::new(2.20, 1.45, 0.38, 0.36),
+        NodeKind::Esclerocio => LinearRgba::new(2.40, 1.55, 0.28, 0.32),
+        NodeKind::CorazonOsmotico => LinearRgba::new(0.45, 1.65, 2.85, 0.36),
         NodeKind::Union => LinearRgba::new(0.75, 1.30, 1.45, 0.24),
         NodeKind::Extractor { deposit_idx } => match soil.deposits.get(deposit_idx).map(|d| d.kind) {
             Some(DepositKind::Water) => LinearRgba::new(0.45, 1.45, 2.65, 0.34),

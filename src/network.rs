@@ -1,14 +1,16 @@
 use std::collections::VecDeque;
 
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::balance::Balance;
+use crate::seasons::{Season, SeasonState};
 use crate::soil::{
     DepositKind, SoilGrid, eval_cubic_bezier, organic_bezier_points, root_start_pos, surface_y_at,
     tree_positions,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceKind {
     Water,
     Glucose,
@@ -17,7 +19,7 @@ pub enum ResourceKind {
     Minerals,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Stock {
     pub w: f32,
     pub n: f32,
@@ -30,12 +32,14 @@ impl Stock {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
     Raiz,
     Union,
     Extractor { deposit_idx: usize },
     Arbol { tree_idx: usize },
+    Esclerocio,
+    CorazonOsmotico,
 }
 
 impl NodeKind {
@@ -45,11 +49,13 @@ impl NodeKind {
             NodeKind::Union => "Union",
             NodeKind::Extractor { .. } => "Extractor",
             NodeKind::Arbol { .. } => "Arbol",
+            NodeKind::Esclerocio => "Bulbo Esclerocio",
+            NodeKind::CorazonOsmotico => "Corazon Osmotico",
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkNode {
     pub id: u32,
     pub pos: Vec2,
@@ -60,11 +66,11 @@ pub struct NetworkNode {
     pub depth: f32,
     pub hibernated: bool,
     pub pressure_visual: f32,
-    /// Eficiencia energetica en [min_unpowered, 1.0] segun Glucosa (C) recibida (relevante en Extractor).
+    /// Eficiencia energetica en [min_unpowered, 1.0] segun Glucosa (C) recibida.
     pub power_efficiency: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkEdge {
     pub id: u32,
     pub u: usize,
@@ -85,9 +91,9 @@ pub struct NetworkEdge {
     pub starve_timer: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeState {
-    pub name: &'static str,
+    pub name: String,
     pub node_idx: usize,
     /// Salud de la copa en [0.0, 1.0]: 0 = seco, 1 = fronda plena.
     pub canopy_health: f32,
@@ -255,7 +261,7 @@ impl MycelialNetwork {
         );
 
         net.trees.push(TreeState {
-            name: "Roble Joven",
+            name: "Roble Joven".to_string(),
             node_idx: tree0_idx,
             canopy_health: 0.62,
             last_flow_nw: 0.0,
@@ -263,7 +269,7 @@ impl MycelialNetwork {
             last_litter_n_rate: 0.0,
         });
         net.trees.push(TreeState {
-            name: "Sauce Seco",
+            name: "Sauce Seco".to_string(),
             node_idx: tree1_idx,
             canopy_health: 0.06,
             last_flow_nw: 0.0,
@@ -418,12 +424,18 @@ impl MycelialNetwork {
             n.stock.n += refund;
         }
 
-        // Limpiar nodos Union/Extractor completamente desconectados devolviendo su stock a Raiz
+        // Limpiar nodos Union/Organo completamente desconectados devolviendo su stock a Raiz
         let mut recycled_stock = Stock::default();
         for idx in [edge.u, edge.v] {
             if self.degree(idx) == 0
                 && let Some(Some(node)) = self.nodes.get(idx)
-                && matches!(node.kind, NodeKind::Union | NodeKind::Extractor { .. })
+                && matches!(
+                    node.kind,
+                    NodeKind::Union
+                        | NodeKind::Extractor { .. }
+                        | NodeKind::Esclerocio
+                        | NodeKind::CorazonOsmotico
+                )
             {
                 recycled_stock.w += node.stock.w;
                 recycled_stock.n += node.stock.n;
@@ -475,16 +487,65 @@ impl MycelialNetwork {
         best.map(|(idx, _)| idx)
     }
 
-    /// Paso determinista completo de simulacion (FixedUpdate a 30 Hz), complejidad O(|V| + |E|).
+    /// Evoluciona un nodo `Union` existente a `Esclerocio` o `CorazonOsmotico`.
+    pub fn upgrade_union_node(
+        &mut self,
+        node_idx: usize,
+        target_kind: NodeKind,
+        balance: &Balance,
+    ) -> Result<(), &'static str> {
+        let extra_n = match target_kind {
+            NodeKind::Esclerocio => balance.organs.esclerocio_extra_n,
+            NodeKind::CorazonOsmotico => balance.organs.osmotico_extra_n,
+            _ => return Err("Organo no valido"),
+        };
+        let Some(Some(node)) = self.nodes.get(node_idx) else {
+            return Err("Nodo inexistente");
+        };
+        if node.kind != NodeKind::Union {
+            return Err("Solo se pueden evolucionar nodos Union");
+        }
+        if !self.spend_nitrogen(node_idx, extra_n) {
+            return Err("Nitrogeno insuficiente para evolucionar");
+        }
+        if let Some(Some(node_mut)) = self.nodes.get_mut(node_idx) {
+            node_mut.kind = target_kind;
+            node_mut.volume = match target_kind {
+                NodeKind::Esclerocio => balance.organs.esclerocio_volume,
+                NodeKind::CorazonOsmotico => 18.0,
+                _ => node_mut.volume,
+            };
+        }
+        Ok(())
+    }
+
+    /// Paso determinista completo (usa Primavera por defecto en tests unitarios sin SeasonState).
+    #[allow(dead_code)]
     pub fn step(&mut self, dt: f32, balance: &Balance, soil: &mut SoilGrid) {
+        let default_season = SeasonState::default();
+        self.step_with_season(dt, balance, soil, &default_season);
+    }
+
+    /// Paso determinista completo de simulacion (FixedUpdate a 30 Hz), complejidad O(|V| + |E|).
+    pub fn step_with_season(
+        &mut self,
+        dt: f32,
+        balance: &Balance,
+        soil: &mut SoilGrid,
+        season: &SeasonState,
+    ) {
         if dt <= 0.0 {
             return;
+        }
+
+        if season.current == Season::Spring {
+            soil.recharge_shallow_water_deposits(balance.seasons.spring_w_recharge_per_sec * dt);
         }
 
         let mut c_produced_tick = 0.0;
         let mut c_upkeep_tick = 0.0;
 
-        // 1. Subsidio basal Zero-Softlock en Raiz + Extraccion alimentada por Glucosa (C)
+        // 1. Subsidio basal Zero-Softlock en Raiz + Extraccion/Bombeo alimentados por Glucosa (C)
         for slot in &mut self.nodes {
             let Some(node) = slot else { continue };
             match node.kind {
@@ -496,7 +557,6 @@ impl MycelialNetwork {
                 }
                 NodeKind::Extractor { deposit_idx } => {
                     if !node.hibernated {
-                        // Costo energetico en C proporcional a la profundidad de bombeo
                         let c_rate = balance.extraction.c_cost_base
                             + balance.extraction.c_cost_per_meter * node.depth;
                         let c_need = (c_rate * dt).max(0.0);
@@ -532,25 +592,55 @@ impl MycelialNetwork {
                         node.power_efficiency = 0.0;
                     }
                 }
+                NodeKind::CorazonOsmotico => {
+                    if !node.hibernated {
+                        let c_need = (balance.organs.osmotico_c_cost * dt).max(0.0);
+                        let c_paid = node.stock.c.min(c_need);
+                        node.stock.c = (node.stock.c - c_paid).max(0.0);
+                        c_upkeep_tick += c_paid;
+                        node.power_efficiency = if c_need > 1e-6 {
+                            (c_paid / c_need).clamp(0.15, 1.0)
+                        } else {
+                            1.0
+                        };
+                    } else {
+                        node.power_efficiency = 0.0;
+                    }
+                }
+                NodeKind::Esclerocio => {
+                    let mult = balance.organs.esclerocio_cap_mult.max(1.0);
+                    node.stock.w = node.stock.w.min(balance.extraction.node_capacity_w * mult);
+                    node.stock.n = node.stock.n.min(balance.extraction.node_capacity_n * mult);
+                    node.stock.c = node.stock.c.min(balance.extraction.node_capacity_c * mult);
+                    node.power_efficiency = 1.0;
+                }
                 NodeKind::Union | NodeKind::Arbol { .. } => {
                     node.power_efficiency = 1.0;
                 }
             }
         }
 
-        // 2. Trueque micorrizico en arboles (Michaelis-Menten), copa y reciclaje de hojarasca (N)
+        // 2. Trueque micorrizico en arboles (Michaelis-Menten + modulacion estacional + hojarasca)
+        let c_max_mult = season.current.c_max_multiplier(balance);
+        let litter_mult = season.current.litter_multiplier(balance);
+
         for tree in &mut self.trees {
             let Some(Some(node)) = self.nodes.get_mut(tree.node_idx) else {
                 continue;
             };
             let tree_x = node.pos.x;
 
+            // Evaporacion superficial en verano
+            if season.current == Season::Summer {
+                let evap = (balance.seasons.summer_evap_per_sec * dt).min(node.stock.w);
+                node.stock.w -= evap;
+            }
+
             let w_use = (node.stock.w * balance.trees.uptake_rate)
                 .min(balance.trees.max_uptake_per_sec);
             let n_use = (node.stock.n * balance.trees.uptake_rate)
                 .min(balance.trees.max_uptake_per_sec);
 
-            // Media armonica suave: requiere tanto W como N para maximo rendimiento
             let flow_nw = if w_use + n_use > 1e-4 {
                 2.0 * (w_use * n_use) / (w_use + n_use)
             } else {
@@ -562,7 +652,7 @@ impl MycelialNetwork {
             node.stock.w -= w_spent;
             node.stock.n -= n_spent;
 
-            let c_max = tree.c_max(balance.trees.c_max_base);
+            let c_max = tree.c_max(balance.trees.c_max_base) * c_max_mult;
             let c_rate = michaelis_menten_glucose(c_max, flow_nw, balance.trees.k_m);
             let c_gain = c_rate * dt;
             node.stock.c = (node.stock.c + c_gain).min(balance.extraction.node_capacity_c);
@@ -571,21 +661,24 @@ impl MycelialNetwork {
             tree.last_flow_nw = flow_nw;
             tree.last_c_output = c_rate;
 
-            // Crecimiento o dormancia suave de la copa (nunca muere)
-            if flow_nw > 0.25 {
-                let growth = balance.trees.canopy_growth_rate * (flow_nw / (flow_nw + 2.5)) * dt;
-                tree.canopy_health = (tree.canopy_health + growth).clamp(0.05, 1.0);
-            } else {
-                tree.canopy_health =
-                    (tree.canopy_health - balance.trees.canopy_decay_rate * dt).clamp(0.05, 1.0);
+            if season.current != Season::Winter {
+                if flow_nw > 0.25 {
+                    let growth = balance.trees.canopy_growth_rate * (flow_nw / (flow_nw + 2.5)) * dt;
+                    tree.canopy_health = (tree.canopy_health + growth).clamp(0.05, 1.0);
+                } else {
+                    tree.canopy_health =
+                        (tree.canopy_health - balance.trees.canopy_decay_rate * dt).clamp(0.05, 1.0);
+                }
             }
 
-            // Reciclaje lento de hojarasca bajo copa sana: devuelve N al suelo y al collar de raiz
             if tree.canopy_health > 0.20 {
-                let litter_soil_rate = balance.trees.litter_n_to_soil_per_sec * tree.canopy_health;
-                let litter_collar_rate = balance.trees.litter_n_to_collar_per_sec * tree.canopy_health;
+                let litter_soil_rate =
+                    balance.trees.litter_n_to_soil_per_sec * tree.canopy_health * litter_mult;
+                let litter_collar_rate =
+                    balance.trees.litter_n_to_collar_per_sec * tree.canopy_health * litter_mult;
                 soil.recharge_nearest_nitrogen_deposit(tree_x, litter_soil_rate * dt);
-                node.stock.n = (node.stock.n + litter_collar_rate * dt).min(balance.extraction.node_capacity_n);
+                node.stock.n =
+                    (node.stock.n + litter_collar_rate * dt).min(balance.extraction.node_capacity_n);
                 tree.last_litter_n_rate = litter_soil_rate + litter_collar_rate;
             } else {
                 tree.last_litter_n_rate = 0.0;
@@ -925,6 +1018,9 @@ fn pump_for_node(node: &NetworkNode, balance: &Balance, kind: ResourceKind) -> f
         (NodeKind::Extractor { .. }, ResourceKind::Water | ResourceKind::Nitrogen) => {
             balance.flow.extractor_pump * node.power_efficiency.clamp(0.15, 1.0)
         }
+        (NodeKind::CorazonOsmotico, ResourceKind::Water | ResourceKind::Nitrogen) => {
+            balance.organs.osmotico_pump * node.power_efficiency.clamp(0.15, 1.0)
+        }
         (NodeKind::Arbol { .. }, ResourceKind::Glucose) => balance.flow.root_pump * 0.9,
         _ => 0.0,
     }
@@ -947,8 +1043,17 @@ pub fn network_fixed_update_system(
     balance: Res<Balance>,
     mut network: ResMut<MycelialNetwork>,
     mut soil: ResMut<SoilGrid>,
+    mut season: ResMut<SeasonState>,
 ) {
-    network.step(time.delta_secs(), &balance, &mut soil);
+    let dt = time.delta_secs();
+    network.step_with_season(dt, &balance, &mut soil, &season);
+    let total_flow: f32 = network
+        .edges
+        .iter()
+        .filter(|e| !e.hibernated)
+        .map(|e| e.flow_w.abs() + e.flow_n.abs() + e.flow_c.abs())
+        .sum();
+    season.advance(dt, total_flow, network.telemetry.active_edges);
 }
 
 // ============================================================================
@@ -1173,5 +1278,38 @@ mod tests {
         assert!((n_high.power_efficiency - 1.0).abs() < 1e-3);
         assert!(n_high.stock.w > n_low.stock.w * 4.0);
         assert!(n_high.stock.c < 50.0, "extractor profundo debe consumir C");
+    }
+
+    #[test]
+    fn test_winter_dormancy_and_esclerocio_upgrade() {
+        let balance = Balance::default();
+        let mut soil = SoilGrid::generate();
+        let mut net = MycelialNetwork::new_starter(&balance);
+
+        let union_idx = net.add_node(
+            Vec2::new(60.0, 260.0),
+            NodeKind::Union,
+            Stock::default(),
+            10.0,
+            64.0,
+        );
+        assert!(net.upgrade_union_node(union_idx, NodeKind::Esclerocio, &balance).is_ok());
+        assert_eq!(net.nodes[union_idx].as_ref().unwrap().kind, NodeKind::Esclerocio);
+        assert!((net.nodes[union_idx].as_ref().unwrap().volume - balance.organs.esclerocio_volume).abs() < 1e-4);
+
+        let mut winter = SeasonState::default();
+        winter.current = Season::Winter;
+        net.step_with_season(1.0 / 30.0, &balance, &mut soil, &winter);
+        let winter_c_out = net.trees[0].last_c_output;
+
+        let mut summer = SeasonState::default();
+        summer.current = Season::Summer;
+        net.step_with_season(1.0 / 30.0, &balance, &mut soil, &summer);
+        let summer_c_out = net.trees[0].last_c_output;
+
+        assert!(
+            summer_c_out > winter_c_out * 10.0,
+            "Verano ({summer_c_out}) debe producir mucho mas C que Invierno ({winter_c_out})"
+        );
     }
 }

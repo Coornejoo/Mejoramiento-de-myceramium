@@ -2,13 +2,24 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
 use crate::balance::{BALANCE_PATH, Balance, BalanceToast};
-use crate::input::{InteractionState, block_reason_label};
+use crate::input::{BuildTool, InteractionState, block_reason_label};
 use crate::network::{MycelialNetwork, NodeKind};
-use crate::soil::SoilGrid;
+use crate::save::{DEFAULT_SAVE_PATH, MilestonesState, PrestigeState};
+use crate::seasons::{Season, SeasonState};
+use crate::soil::{BASE_SURFACE_Y, SoilGrid, WORLD_H};
 
 #[derive(Resource, Default)]
 pub struct DebugPanelState {
     pub open: bool,
+    pub show_milestones: bool,
+}
+
+#[derive(Resource, Default)]
+pub struct UiActionQueue {
+    pub save_requested: bool,
+    pub load_requested: bool,
+    pub new_game_requested: bool,
+    pub jump_to_y: Option<f32>,
 }
 
 pub fn toggle_debug_panel_system(
@@ -25,9 +36,14 @@ pub fn ui_hud_and_debug_system(
     mut balance: ResMut<Balance>,
     mut toast: ResMut<BalanceToast>,
     mut panel: ResMut<DebugPanelState>,
+    mut actions: ResMut<UiActionQueue>,
+    mut interaction: ResMut<InteractionState>,
     network: Res<MycelialNetwork>,
     soil: Res<SoilGrid>,
-    interaction: Res<InteractionState>,
+    season: Res<SeasonState>,
+    milestones: Res<MilestonesState>,
+    prestige: Res<PrestigeState>,
+    cam_q: Query<&Transform, With<Camera2d>>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     configure_botanical_style(ctx);
@@ -42,12 +58,12 @@ pub fn ui_hud_and_debug_system(
 
     let tel = &network.telemetry;
 
-    // 1. Barra superior minimalista con W, N, C, tasas y estado de arboles
+    // 1. Barra superior: recursos, estacion, velocidad de tiempo y acciones de partida
     egui::Panel::top("hud_top")
         .frame(
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(10, 15, 22, 224))
-                .inner_margin(egui::Margin::symmetric(14, 8))
+                .fill(egui::Color32::from_rgba_unmultiplied(10, 15, 22, 226))
+                .inner_margin(egui::Margin::symmetric(12, 7))
                 .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(36, 54, 68))),
         )
         .show(&mut viewport_ui, |ui| {
@@ -55,30 +71,37 @@ pub fn ui_hud_and_debug_system(
                 ui.label(
                     egui::RichText::new("MYCELARIUM")
                         .strong()
-                        .size(15.0)
+                        .size(14.5)
                         .color(egui::Color32::from_rgb(218, 232, 224)),
                 );
+                if prestige.ancestral_essence > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("✦ {}", prestige.ancestral_essence))
+                            .strong()
+                            .color(egui::Color32::from_rgb(235, 195, 95)),
+                    );
+                }
                 ui.separator();
 
                 resource_chip(
                     ui,
-                    "Agua (W)",
+                    "W",
                     tel.total_w,
                     tel.rate_w,
                     egui::Color32::from_rgb(125, 205, 255),
                 );
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 resource_chip(
                     ui,
-                    "Nitrogeno (N)",
+                    "N",
                     tel.total_n,
                     tel.rate_n,
                     egui::Color32::from_rgb(80, 235, 215),
                 );
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 resource_chip(
                     ui,
-                    "Glucosa (C)",
+                    "C",
                     tel.total_c,
                     tel.rate_c,
                     egui::Color32::from_rgb(255, 198, 86),
@@ -86,21 +109,43 @@ pub fn ui_hud_and_debug_system(
 
                 ui.separator();
 
-                // Estado de la red (activas / hibernadas)
+                // Chip de Estacion + Año + progreso
+                let s_col = season_color(season.current);
                 ui.label(
-                    egui::RichText::new(format!("Hifas: {}", tel.active_edges))
-                        .color(egui::Color32::from_rgb(185, 205, 210)),
+                    egui::RichText::new(format!(
+                        "{} · Ano {} ({})",
+                        season.current.label(),
+                        season.year,
+                        season.current.short_hint()
+                    ))
+                    .strong()
+                    .color(s_col),
                 );
-                if tel.hibernated_edges > 0 {
-                    ui.label(
-                        egui::RichText::new(format!("({} hibernadas)", tel.hibernated_edges))
-                            .color(egui::Color32::from_rgb(160, 165, 175)),
-                    );
+                let prog_bar = egui::ProgressBar::new(season.progress())
+                    .desired_width(48.0)
+                    .fill(s_col);
+                ui.add(prog_bar);
+
+                ui.separator();
+
+                // Control de velocidad (Pausa / 1x / 2x / 3x)
+                if ui
+                    .selectable_label(interaction.paused, "||")
+                    .on_hover_text("Pausar / Reanudar [Espacio]")
+                    .clicked()
+                {
+                    interaction.paused = !interaction.paused;
+                }
+                for spd in [1.0_f32, 2.0, 3.0] {
+                    let active = !interaction.paused && (interaction.speed_multiplier - spd).abs() < 0.05;
+                    if ui.selectable_label(active, format!("{spd:.0}x")).clicked() {
+                        interaction.paused = false;
+                        interaction.speed_multiplier = spd;
+                    }
                 }
 
                 ui.separator();
 
-                // Estado de los 2 arboles en superficie
                 for tree in &network.trees {
                     let pct = (tree.canopy_health * 100.0).round() as i32;
                     let col = if tree.canopy_health >= 0.45 {
@@ -111,48 +156,80 @@ pub fn ui_hud_and_debug_system(
                         egui::Color32::from_rgb(165, 155, 145)
                     };
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{}: {}% (+{:.1} C/s)",
-                            tree.name, pct, tree.last_c_output
-                        ))
-                        .color(col),
+                        egui::RichText::new(format!("{}: {}%", tree.name, pct))
+                            .size(12.0)
+                            .color(col),
                     );
-                    ui.add_space(4.0);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .selectable_label(panel.open, "Balance [F12]")
-                        .clicked()
-                    {
+                    if ui.selectable_label(panel.open, "Balance [F12]").clicked() {
                         panel.open = !panel.open;
                     }
-                    if ui.button("Recargar [F5]").clicked() {
-                        match Balance::load_from_path(BALANCE_PATH) {
-                            Ok(loaded) => {
-                                *balance = loaded;
-                                toast.push("balance.toml recargado", false);
-                            }
-                            Err(err) => toast.push(err, true),
-                        }
+                    if ui.selectable_label(panel.show_milestones, "Objetivos").clicked() {
+                        panel.show_milestones = !panel.show_milestones;
+                    }
+                    if ui
+                        .button("Cargar")
+                        .on_hover_text(format!("Cargar desde {DEFAULT_SAVE_PATH}"))
+                        .clicked()
+                    {
+                        actions.load_requested = true;
+                    }
+                    if ui
+                        .button("Guardar")
+                        .on_hover_text(format!("Guardar en {DEFAULT_SAVE_PATH}"))
+                        .clicked()
+                    {
+                        actions.save_requested = true;
                     }
                 });
             });
         });
 
-    // 2. Barra inferior discreta con controles y mensaje toast
+    // 2. Barra inferior: selector de herramientas de construccion + atajos
     egui::Panel::bottom("hud_bottom")
         .frame(
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(10, 14, 20, 200))
-                .inner_margin(egui::Margin::symmetric(14, 5)),
+                .fill(egui::Color32::from_rgba_unmultiplied(10, 14, 20, 218))
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 44, 56))),
         )
         .show(&mut viewport_ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Clic izq. + arrastrar desde nodo: Trazar hifa  |  Clic der. sobre hifa: Podar (+80% N)  |  Rueda: Zoom  |  WASD / Clic central: Camara  |  Espacio: Centrar",
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(interaction.tool == BuildTool::Union, "[1] Union")
+                    .clicked()
+                {
+                    interaction.tool = BuildTool::Union;
+                }
+                if ui
+                    .selectable_label(
+                        interaction.tool == BuildTool::Esclerocio,
+                        format!("[2] Esclerocio (+{:.0} N)", balance.organs.esclerocio_extra_n),
                     )
+                    .on_hover_text("Gran almacen para sobrevivir el Invierno (clic sobre Union para evolucionar)")
+                    .clicked()
+                {
+                    interaction.tool = BuildTool::Esclerocio;
+                }
+                if ui
+                    .selectable_label(
+                        interaction.tool == BuildTool::CorazonOsmotico,
+                        format!("[3] Corazon Osmotico (+{:.0} N)", balance.organs.osmotico_extra_n),
+                    )
+                    .on_hover_text("Bomba activa contra gravedad desde estratos profundos (consume C/s)")
+                    .clicked()
+                {
+                    interaction.tool = BuildTool::CorazonOsmotico;
+                }
+
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Hifas: {} (hib: {})  |  Arrastrar: Trazar  |  Clic der.: Podar +80% N  |  Espacio: Pausa  |  C: Centrar",
+                        tel.active_edges, tel.hibernated_edges
+                    ))
                     .size(11.5)
                     .color(egui::Color32::from_rgb(148, 166, 176)),
                 );
@@ -170,7 +247,94 @@ pub fn ui_hud_and_debug_system(
             });
         });
 
-    // 3. Tooltip flotante durante el trazado de hifa (costo N, tipo de destino o bloqueo)
+    // 3. Regla lateral izquierda de estratos (clicable para navegar verticalmente)
+    let cam_y = cam_q.single().map(|t| t.translation.y).unwrap_or(200.0);
+    egui::Area::new(egui::Id::new("strata_ruler"))
+        .fixed_pos(egui::pos2(10.0, 62.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(12, 18, 26, 200))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 8))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 56, 68)))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("ESTRATOS")
+                            .strong()
+                            .size(10.5)
+                            .color(egui::Color32::from_rgb(160, 180, 190)),
+                    );
+                    ui.add_space(4.0);
+                    let bands = [
+                        ("Superficie", BASE_SURFACE_Y + 60.0, egui::Color32::from_rgb(110, 205, 125)),
+                        ("Humus", BASE_SURFACE_Y - 170.0, egui::Color32::from_rgb(168, 132, 92)),
+                        ("Arcilla", BASE_SURFACE_Y - 560.0, egui::Color32::from_rgb(185, 112, 95)),
+                        ("Caliza", BASE_SURFACE_Y - 1080.0, egui::Color32::from_rgb(115, 155, 215)),
+                    ];
+                    for (name, target_y, col) in bands {
+                        let near = (cam_y - target_y).abs() < 210.0;
+                        let prefix = if near { "▶ " } else { "  " };
+                        let text = egui::RichText::new(format!("{prefix}{name}"))
+                            .size(11.5)
+                            .color(if near {
+                                col
+                            } else {
+                                egui::Color32::from_rgb(140, 154, 164)
+                            });
+                        if ui.selectable_label(near, text).clicked() {
+                            actions.jump_to_y = Some(target_y.clamp(-WORLD_H * 0.44, WORLD_H * 0.42));
+                        }
+                    }
+                });
+        });
+
+    // 4. Panel derecho de Objetivos / Hitos
+    if panel.show_milestones {
+        egui::Area::new(egui::Id::new("milestones_card"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 56.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(12, 18, 26, 224))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 68, 78)))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("OBJETIVOS DEL BOSQUE")
+                                .strong()
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(220, 232, 224)),
+                        );
+                        ui.add_space(4.0);
+                        for (title, done) in milestones.items() {
+                            let mark = if done { "[✓]" } else { "[ ]" };
+                            let col = if done {
+                                egui::Color32::from_rgb(115, 225, 145)
+                            } else {
+                                egui::Color32::from_rgb(180, 192, 200)
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("{mark} {title}"))
+                                    .size(11.5)
+                                    .color(col),
+                            );
+                        }
+                        if season.last_winter_avg_flow > 0.0 {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Ultimo Q_inv: {:.1}  |  Inviernos: {}",
+                                    season.last_winter_avg_flow, season.winters_survived
+                                ))
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(160, 195, 225)),
+                            );
+                        }
+                    });
+            });
+    }
+
+    // 5. Tooltips de trazado o inspeccion de nodos
     if let Some(drag) = &interaction.drag {
         if let Some(pointer) = ctx.pointer_latest_pos() {
             egui::Area::new(egui::Id::new("drag_tooltip"))
@@ -187,7 +351,7 @@ pub fn ui_hud_and_debug_system(
                                         let name = network
                                             .trees
                                             .get(tree_idx)
-                                            .map(|t| t.name)
+                                            .map(|t| t.name.as_str())
                                             .unwrap_or("Arbol");
                                         format!("Conectar a {name}")
                                     }
@@ -202,7 +366,7 @@ pub fn ui_hud_and_debug_system(
                                     .unwrap_or("Deposito");
                                 format!("+ Extractor: {name}")
                             } else {
-                                "+ Nodo Union".to_string()
+                                format!("+ {}", interaction.tool.label())
                             };
 
                             ui.label(egui::RichText::new(target_label).strong());
@@ -240,7 +404,6 @@ pub fn ui_hud_and_debug_system(
         && let Some(Some(node)) = network.nodes.get(node_idx)
         && let Some(pointer) = ctx.pointer_latest_pos()
     {
-        // Inspeccion rapida al pasar el raton sobre cualquier nodo
         egui::Area::new(egui::Id::new("node_inspect_tooltip"))
             .fixed_pos(pointer + egui::vec2(18.0, 14.0))
             .interactable(false)
@@ -316,6 +479,27 @@ pub fn ui_hud_and_debug_system(
                                     .color(col),
                                 );
                             }
+                            NodeKind::CorazonOsmotico => {
+                                let eff_pct = (node.power_efficiency * 100.0).round() as i32;
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Bombeo activo: {}% (-{:.2} C/s)",
+                                        eff_pct, balance.organs.osmotico_c_cost
+                                    ))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(125, 205, 255)),
+                                );
+                            }
+                            NodeKind::Esclerocio => {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Almacen {:.1}x · Volumen {:.0}",
+                                        balance.organs.esclerocio_cap_mult, node.volume
+                                    ))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(255, 200, 95)),
+                                );
+                            }
                             NodeKind::Arbol { tree_idx } => {
                                 if let Some(tr) = network.trees.get(tree_idx) {
                                     ui.label(
@@ -328,7 +512,18 @@ pub fn ui_hud_and_debug_system(
                                     );
                                 }
                             }
-                            NodeKind::Union => {}
+                            NodeKind::Union => {
+                                if interaction.tool != BuildTool::Union {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Clic izq. para evolucionar a {}",
+                                            interaction.tool.label()
+                                        ))
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(125, 235, 185)),
+                                    );
+                                }
+                            }
                         }
                         let soil_info = soil
                             .cell_at(node.pos)
@@ -343,7 +538,7 @@ pub fn ui_hud_and_debug_system(
             });
     }
 
-    // 4. Panel F12: Sliders de Balance en tiempo real + Grafica en vivo de Glucosa (C)
+    // 6. Panel F12: Sliders de Balance en tiempo real + Grafica en vivo de Glucosa (C)
     if panel.open {
         let mut open = panel.open;
         egui::Window::new("Telemetria y Balanceo en Vivo [F12]")
@@ -352,7 +547,7 @@ pub fn ui_hud_and_debug_system(
             .resizable(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Recargar balance.toml (F5)").clicked() {
+                    if ui.button("Recargar TOML (F5)").clicked() {
                         match Balance::load_from_path(BALANCE_PATH) {
                             Ok(loaded) => {
                                 *balance = loaded;
@@ -375,7 +570,6 @@ pub fn ui_hud_and_debug_system(
 
                 ui.separator();
 
-                // Grafica en vivo de Glucosa (C) y tasas de produccion vs mantenimiento
                 ui.label(
                     egui::RichText::new(format!(
                         "Glucosa (C): {:.1}   |   Prod: +{:.2}/s   Upkeep: -{:.2}/s   |   Ø medio: {:.2}",
@@ -413,10 +607,21 @@ pub fn ui_hud_and_debug_system(
                     egui::CollapsingHeader::new("Metabolismo (Kleiber) e Hibernacion")
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.add(egui::Slider::new(&mut balance.metabolism.kleiber_k_m, 0.0..=0.4).text("k_m upkeep D^0.75"));
+                            ui.add(egui::Slider::new(&mut balance.metabolism.kleiber_k_m, 0.0..=0.5).text("k_m upkeep D^0.75"));
                             ui.add(egui::Slider::new(&mut balance.metabolism.root_basal_c_subsidy, 0.2..=5.0).text("subsidio Raiz C/s"));
                             ui.add(egui::Slider::new(&mut balance.metabolism.hibernation_grace_secs, 0.5..=8.0).text("gracia hibernacion (s)"));
                             ui.add(egui::Slider::new(&mut balance.metabolism.wake_c_threshold, 0.5..=10.0).text("umbral despertar C"));
+                        });
+
+                    egui::CollapsingHeader::new("Estaciones y Organos (Fase 2)")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add(egui::Slider::new(&mut balance.seasons.duration_secs, 12.0..=90.0).text("duracion estacion (s)"));
+                            ui.add(egui::Slider::new(&mut balance.seasons.spring_w_recharge_per_sec, 0.0..=3.0).text("lluvia primavera W/s"));
+                            ui.add(egui::Slider::new(&mut balance.seasons.winter_c_max_mult, 0.0..=0.35).text("C_max invierno mult"));
+                            ui.add(egui::Slider::new(&mut balance.organs.esclerocio_extra_n, 4.0..=40.0).text("costo Esclerocio N"));
+                            ui.add(egui::Slider::new(&mut balance.organs.osmotico_extra_n, 4.0..=45.0).text("costo Osmotico N"));
+                            ui.add(egui::Slider::new(&mut balance.organs.osmotico_pump, 1.0..=15.0).text("bomba Osmotica"));
                         });
 
                     egui::CollapsingHeader::new("Arboles (Michaelis-Menten + Hojarasca)")
@@ -451,6 +656,15 @@ pub fn ui_hud_and_debug_system(
     Ok(())
 }
 
+fn season_color(s: Season) -> egui::Color32 {
+    match s {
+        Season::Spring => egui::Color32::from_rgb(120, 225, 175),
+        Season::Summer => egui::Color32::from_rgb(255, 208, 92),
+        Season::Autumn => egui::Color32::from_rgb(238, 145, 72),
+        Season::Winter => egui::Color32::from_rgb(165, 212, 255),
+    }
+}
+
 fn resource_chip(
     ui: &mut egui::Ui,
     label: &str,
@@ -468,7 +682,7 @@ fn resource_chip(
     };
     ui.label(
         egui::RichText::new(format!("({sign}{rate:.1}/s)"))
-            .size(11.5)
+            .size(11.0)
             .color(rate_col),
     );
 }
@@ -505,7 +719,6 @@ fn draw_glucose_chart(ui: &mut egui::Ui, network: &MycelialNetwork) {
     let pad = 8.0;
     let inner = rect.shrink(pad);
 
-    // Lineas guia horizontales
     for step in 1..4 {
         let y = inner.bottom() - inner.height() * (step as f32 / 4.0);
         painter.line_segment(

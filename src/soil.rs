@@ -456,6 +456,23 @@ impl SoilGrid {
         }
     }
 
+    /// Recarga lenta de acuiferos superficiales de Agua durante la lluvia de Primavera.
+    pub fn recharge_shallow_water_deposits(&mut self, amount_each: f32) {
+        if amount_each <= 0.0 {
+            return;
+        }
+        for dep in &mut self.deposits {
+            if dep.kind == DepositKind::Water && dep.pos.y > -120.0 && dep.remaining < dep.initial {
+                dep.remaining = (dep.remaining + amount_each).min(dep.initial);
+                let new_ratio = dep.ratio();
+                if (dep.last_rendered_ratio - new_ratio).abs() >= 0.025 {
+                    dep.last_rendered_ratio = new_ratio;
+                    self.texture_dirty = true;
+                }
+            }
+        }
+    }
+
     /// Valida una curva de Bezier contra rocas, superficie y limites de longitud,
     /// e integra la dureza del terreno para calcular el costo exacto en N.
     pub fn validate_bezier(

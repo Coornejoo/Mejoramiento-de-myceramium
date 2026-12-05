@@ -1,5 +1,6 @@
 /target/
 /art_raw/
 /art_asf/
+/saves/
 **/*.rs.bk
 *.pdb
