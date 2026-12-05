@@ -1,0 +1,424 @@
+use bevy::{
+    input::mouse::{MouseScrollUnit, MouseWheel},
+    prelude::*,
+    window::PrimaryWindow,
+};
+use bevy_egui::EguiContexts;
+
+use crate::balance::{Balance, BalanceToast};
+use crate::network::{MycelialNetwork, NodeKind, Stock};
+use crate::soil::{
+    PathBlockReason, PathCheck, SoilGrid, WORLD_H, WORLD_W, eval_cubic_bezier,
+    organic_bezier_points, root_start_pos,
+};
+
+#[derive(Debug, Clone)]
+pub struct ActiveDrag {
+    pub source_node: usize,
+    pub target_world: Vec2,
+    pub snap_node: Option<usize>,
+    pub snap_deposit: Option<usize>,
+    pub preview_pts: [Vec2; 4],
+    pub path_check: PathCheck,
+    pub cost_n: f32,
+    pub can_afford: bool,
+    pub already_connected: bool,
+}
+
+#[derive(Resource)]
+pub struct InteractionState {
+    pub drag: Option<ActiveDrag>,
+    pub hovered_node: Option<usize>,
+    pub hovered_edge: Option<usize>,
+    pub pan_world_anchor: Option<Vec2>,
+    pub zoom_target: f32,
+}
+
+impl Default for InteractionState {
+    fn default() -> Self {
+        Self {
+            drag: None,
+            hovered_node: None,
+            hovered_edge: None,
+            pan_world_anchor: None,
+            zoom_target: 1.05,
+        }
+    }
+}
+
+pub fn camera_controls_system(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut wheel_events: MessageReader<MouseWheel>,
+    mut contexts: EguiContexts,
+    window_q: Query<&Window, With<PrimaryWindow>>,
+    mut cam_q: Query<(&Camera, &GlobalTransform, &mut Transform, &mut Projection), With<Camera2d>>,
+    mut state: ResMut<InteractionState>,
+) {
+    let ui_wants_pointer = contexts
+        .ctx_mut()
+        .map(|ctx| ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui())
+        .unwrap_or(false);
+    let ui_wants_keyboard = contexts
+        .ctx_mut()
+        .map(|ctx| ctx.egui_wants_keyboard_input())
+        .unwrap_or(false);
+
+    let Ok((camera, cam_gtf, mut cam_tf, mut projection)) = cam_q.single_mut() else {
+        return;
+    };
+
+    // 1. Zoom suave con rueda del raton
+    if !ui_wants_pointer {
+        for ev in wheel_events.read() {
+            let delta = match ev.unit {
+                MouseScrollUnit::Line => ev.y,
+                MouseScrollUnit::Pixel => ev.y / 60.0,
+            };
+            if delta.abs() > 1e-4 {
+                state.zoom_target = (state.zoom_target * (1.0 - delta * 0.12)).clamp(0.40, 2.30);
+            }
+        }
+    } else {
+        wheel_events.clear();
+    }
+
+    let current_scale = if let Projection::Orthographic(ref mut ortho) = *projection {
+        let smooth = (time.delta_secs() * 12.0).clamp(0.0, 1.0);
+        ortho.scale += (state.zoom_target - ortho.scale) * smooth;
+        ortho.scale
+    } else {
+        1.0
+    };
+
+    // 2. Panning con WASD / Flechas
+    if !ui_wants_keyboard {
+        let mut dir = Vec2::ZERO;
+        if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+            dir.y += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+            dir.y -= 1.0;
+        }
+        if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
+            dir.x -= 1.0;
+        }
+        if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+            dir.x += 1.0;
+        }
+        if dir != Vec2::ZERO {
+            let speed = 560.0 * current_scale;
+            let step = dir.normalize() * speed * time.delta_secs();
+            cam_tf.translation.x += step.x;
+            cam_tf.translation.y += step.y;
+        }
+        if keys.just_pressed(KeyCode::Home) || keys.just_pressed(KeyCode::Space) {
+            let r = root_start_pos();
+            cam_tf.translation.x = r.x;
+            cam_tf.translation.y = r.y + 40.0;
+            state.zoom_target = 1.05;
+        }
+    }
+
+    // 3. Panning arrastrando con boton central
+    let cursor_world = window_q
+        .single()
+        .ok()
+        .and_then(|w| w.cursor_position())
+        .and_then(|pos| camera.viewport_to_world_2d(cam_gtf, pos).ok());
+
+    if mouse_buttons.just_pressed(MouseButton::Middle) && !ui_wants_pointer {
+        state.pan_world_anchor = cursor_world;
+    }
+    if mouse_buttons.pressed(MouseButton::Middle) {
+        if let (Some(anchor), Some(now)) = (state.pan_world_anchor, cursor_world) {
+            let delta = anchor - now;
+            cam_tf.translation.x += delta.x;
+            cam_tf.translation.y += delta.y;
+        }
+    } else {
+        state.pan_world_anchor = None;
+    }
+
+    // Limitar camara dentro del corte lateral 2400 x 1800 px con margen suave
+    cam_tf.translation.x = cam_tf.translation.x.clamp(-WORLD_W * 0.48, WORLD_W * 0.48);
+    cam_tf.translation.y = cam_tf.translation.y.clamp(-WORLD_H * 0.46, WORLD_H * 0.44);
+}
+
+pub fn network_input_system(
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut contexts: EguiContexts,
+    window_q: Query<&Window, With<PrimaryWindow>>,
+    cam_q: Query<(&Camera, &GlobalTransform, &Projection), With<Camera2d>>,
+    balance: Res<Balance>,
+    soil: Res<SoilGrid>,
+    mut network: ResMut<MycelialNetwork>,
+    mut state: ResMut<InteractionState>,
+    mut toast: ResMut<BalanceToast>,
+) {
+    let ui_wants_pointer = contexts
+        .ctx_mut()
+        .map(|ctx| ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui())
+        .unwrap_or(false);
+
+    let Ok((camera, cam_gtf, projection)) = cam_q.single() else {
+        return;
+    };
+    let zoom = match projection {
+        Projection::Orthographic(o) => o.scale,
+        _ => 1.0,
+    };
+
+    let Some(cursor_world) = window_q
+        .single()
+        .ok()
+        .and_then(|w| w.cursor_position())
+        .and_then(|pos| camera.viewport_to_world_2d(cam_gtf, pos).ok())
+    else {
+        return;
+    };
+
+    let node_pick_r = (26.0 * zoom.clamp(0.75, 1.8)).clamp(20.0, 44.0);
+    let edge_pick_r = (16.0 * zoom.clamp(0.75, 1.8)).clamp(12.0, 28.0);
+
+    state.hovered_node = if ui_wants_pointer {
+        None
+    } else {
+        network.find_nearest_node(cursor_world, node_pick_r)
+    };
+    state.hovered_edge = if ui_wants_pointer || state.drag.is_some() || state.hovered_node.is_some() {
+        None
+    } else {
+        network.find_nearest_edge(cursor_world, edge_pick_r)
+    };
+
+    // 1. Iniciar trazado con clic izquierdo desde cualquier nodo existente
+    if mouse_buttons.just_pressed(MouseButton::Left) && !ui_wants_pointer {
+        if let Some(src_idx) = state.hovered_node {
+            if let Some(drag) = evaluate_drag(src_idx, cursor_world, &network, &soil, &balance) {
+                state.drag = Some(drag);
+            }
+        }
+    }
+
+    // 2. Actualizar curva de previsualizacion mientras se arrastra
+    if mouse_buttons.pressed(MouseButton::Left) {
+        if let Some(src_idx) = state.drag.as_ref().map(|d| d.source_node) {
+            state.drag = evaluate_drag(src_idx, cursor_world, &network, &soil, &balance);
+        }
+    }
+
+    // 3. Soltar clic izquierdo: confirmar creacion de nodo/arista si es valida
+    if mouse_buttons.just_released(MouseButton::Left) {
+        if let Some(drag) = state.drag.take() {
+            if drag.path_check.valid && drag.can_afford && !drag.already_connected {
+                if network.spend_nitrogen(drag.source_node, drag.cost_n) {
+                    let ppm = balance.world.pixels_per_meter.max(1.0);
+                    let length_m = (drag.path_check.length_px / ppm).max(0.2);
+
+                    let target_idx = if let Some(existing) = drag.snap_node {
+                        existing
+                    } else if let Some(deposit_idx) = drag.snap_deposit {
+                        network.add_node(
+                            drag.target_world,
+                            NodeKind::Extractor { deposit_idx },
+                            Stock::default(),
+                            12.0,
+                            ppm,
+                        )
+                    } else {
+                        network.add_node(
+                            drag.target_world,
+                            NodeKind::Union,
+                            Stock::default(),
+                            10.0,
+                            ppm,
+                        )
+                    };
+
+                    network.add_edge(
+                        drag.source_node,
+                        target_idx,
+                        drag.preview_pts,
+                        length_m,
+                        balance.physarum.d_initial,
+                        drag.cost_n,
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Poda con clic derecho sobre cualquier arista (reembolso 80% de N)
+    if mouse_buttons.just_pressed(MouseButton::Right) && !ui_wants_pointer {
+        if state.drag.is_some() {
+            state.drag = None;
+        } else if let Some(edge_idx) = network.find_nearest_edge(cursor_world, edge_pick_r) {
+            if let Some(refund) = network.prune_edge(edge_idx, balance.economy.prune_refund_ratio) {
+                toast.push(format!("Hifa podada (+{refund:.1} N, 80% reembolso)"), false);
+            }
+        }
+    }
+}
+
+fn evaluate_drag(
+    source_node: usize,
+    cursor_world: Vec2,
+    network: &MycelialNetwork,
+    soil: &SoilGrid,
+    balance: &Balance,
+) -> Option<ActiveDrag> {
+    let src_pos = network.nodes.get(source_node)?.as_ref()?.pos;
+
+    // Iman hacia nodos existentes (excepto el mismo origen)
+    let snap_node = network
+        .find_nearest_node(cursor_world, 30.0)
+        .filter(|&idx| idx != source_node);
+
+    let already_connected = snap_node
+        .map(|dst| network.has_edge_between(source_node, dst))
+        .unwrap_or(false);
+
+    // Si no imanta a nodo, revisar si cae sobre un deposito activo
+    let snap_deposit = if snap_node.is_none() {
+        soil.deposit_at(cursor_world)
+    } else {
+        None
+    };
+
+    let target_world = if let Some(dst) = snap_node {
+        network.nodes[dst].as_ref()?.pos
+    } else if let Some(dep_idx) = snap_deposit {
+        soil.deposits[dep_idx].pos
+    } else {
+        cursor_world
+    };
+
+    let allow_surface_end = snap_node
+        .and_then(|idx| network.nodes[idx].as_ref())
+        .map(|n| matches!(n.kind, NodeKind::Arbol { .. }))
+        .unwrap_or(false);
+
+    let seed = (source_node as u32).wrapping_mul(997)
+        ^ ((target_world.x as i32 as u32).wrapping_mul(31))
+        ^ ((target_world.y as i32 as u32).wrapping_mul(131));
+    let preview_pts = organic_bezier_points(src_pos, target_world, seed);
+
+    let ppm = balance.world.pixels_per_meter.max(1.0);
+    let path_check = soil.validate_bezier(
+        preview_pts,
+        ppm,
+        balance.economy.min_segment_px,
+        balance.economy.max_segment_px,
+        allow_surface_end,
+    );
+
+    let cost_n = (path_check.weighted_hardness_meters * balance.economy.build_cost_n_per_meter)
+        .max(balance.economy.min_build_cost_n);
+    let can_afford = network.total_nitrogen() + 1e-4 >= cost_n;
+
+    Some(ActiveDrag {
+        source_node,
+        target_world,
+        snap_node,
+        snap_deposit,
+        preview_pts,
+        path_check,
+        cost_n,
+        can_afford,
+        already_connected,
+    })
+}
+
+pub fn draw_interaction_gizmos_system(
+    mut gizmos: Gizmos,
+    time: Res<Time>,
+    state: Res<InteractionState>,
+    network: Res<MycelialNetwork>,
+    soil: Res<SoilGrid>,
+) {
+    let pulse = (time.elapsed_secs() * 5.0).sin() * 2.0;
+
+    // Anillo sutil en los nodos Arbol no conectados para guiar visualmente al jugador
+    for tree in &network.trees {
+        if network.degree(tree.node_idx) == 0
+            && let Some(Some(node)) = network.nodes.get(tree.node_idx)
+        {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(node.pos),
+                23.0 + pulse,
+                Color::LinearRgba(LinearRgba::new(0.85, 1.55, 0.70, 0.75)),
+            );
+        }
+    }
+
+    // Resaltar nodo bajo el cursor
+    if let Some(node_idx) = state.hovered_node
+        && let Some(Some(node)) = network.nodes.get(node_idx)
+    {
+        gizmos.circle_2d(
+            Isometry2d::from_translation(node.pos),
+            22.0 + pulse * 0.6,
+            Color::LinearRgba(LinearRgba::new(1.5, 2.2, 2.0, 0.9)),
+        );
+    }
+
+    // Resaltar arista bajo el cursor (lista para podar con clic derecho)
+    if let Some(edge_idx) = state.hovered_edge
+        && let Some(edge) = network.edges.get(edge_idx)
+    {
+        draw_bezier_gizmo(
+            &mut gizmos,
+            edge.control_points_bezier,
+            Color::LinearRgba(LinearRgba::new(2.4, 0.55, 0.35, 0.95)),
+        );
+    }
+
+    // Curva de previsualizacion al arrastrar una nueva hifa
+    if let Some(drag) = &state.drag {
+        let valid = drag.path_check.valid && drag.can_afford && !drag.already_connected;
+        let col = if valid {
+            if drag.snap_deposit.is_some() || drag.snap_node.is_some() {
+                Color::LinearRgba(LinearRgba::new(0.45, 2.8, 2.2, 0.95))
+            } else {
+                Color::LinearRgba(LinearRgba::new(1.3, 2.4, 1.6, 0.90))
+            }
+        } else {
+            Color::LinearRgba(LinearRgba::new(2.6, 0.45, 0.35, 0.95))
+        };
+
+        draw_bezier_gizmo(&mut gizmos, drag.preview_pts, col);
+
+        // Circulo en el punto destino o deposito imantado
+        let ring_r = if let Some(dep_idx) = drag.snap_deposit {
+            soil.deposits
+                .get(dep_idx)
+                .map(|d| d.radius + 4.0)
+                .unwrap_or(20.0)
+        } else {
+            16.0
+        };
+        gizmos.circle_2d(Isometry2d::from_translation(drag.target_world), ring_r, col);
+    }
+}
+
+fn draw_bezier_gizmo(gizmos: &mut Gizmos, pts: [Vec2; 4], color: Color) {
+    const STEPS: usize = 24;
+    let mut prev = pts[0];
+    for i in 1..=STEPS {
+        let p = eval_cubic_bezier(pts, i as f32 / STEPS as f32);
+        gizmos.line_2d(prev, p, color);
+        prev = p;
+    }
+}
+
+pub fn block_reason_label(reason: PathBlockReason) -> &'static str {
+    match reason {
+        PathBlockReason::HardRock => "Bloqueado: roca dura",
+        PathBlockReason::AboveSurface => "Bloqueado: sobre la superficie",
+        PathBlockReason::TooShort => "Segmento muy corto",
+        PathBlockReason::TooLong => "Demasiado largo (crea un nodo Union intermedio)",
+        PathBlockReason::OutOfBounds => "Fuera de los limites del mapa",
+    }
+}

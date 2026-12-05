@@ -1,0 +1,32 @@
+[package]
+name = "mycelarium"
+version = "0.1.0"
+edition = "2024"
+description = "Mycelarium 2D — Automatizacion organica subterranea en Rust + Bevy"
+
+[dependencies]
+bevy = { version = "0.20", default-features = false, features = [
+    "default_app",
+    "2d_bevy_render",
+    "ui_bevy_render",
+    "std",
+    "bevy_winit",
+    "bevy_clipboard",
+    "default_font",
+    "multi_threaded",
+    "x11",
+    "wayland",
+    "custom_cursor",
+    "tonemapping_luts",
+    "zstd_rust",
+] }
+bevy_egui = "0.43"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+# Optimizacion ligera para iteracion rapida con 60 FPS fluidos en modo dev
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

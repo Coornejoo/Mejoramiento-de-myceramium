@@ -1,0 +1,81 @@
+# Mycelarium 2D — Parametros de simulacion y balanceo (recargable en vivo con F5)
+
+[world]
+pixels_per_meter = 64.0
+sim_hz = 30.0
+
+[flow]
+# Conductancia Poiseuille: Q = clamp((k_f * D^2 / L) * (P_u - P_v), -c_q*D^2, c_q*D^2)
+k_f = 18.0
+c_q = 14.0
+# Gravedad efectiva en corte lateral: P_u = S_u / V_u + P_bomba - rho_g * profundidad
+rho_g = 0.32
+# Impulso turgente del agua para ayudar a elevar Nitrogeno contra gravedad
+w_turgor_boost = 0.55
+# Factor gravitatorio reducido para la savia descendente de Glucosa
+c_gravity_factor = 0.28
+# Bombeo basal en Raiz y Extractores (los extractores escalan su bombeo segun energia C)
+root_pump = 2.0
+extractor_pump = 4.4
+
+[physarum]
+# dD/dt = alpha * |Q|^1.8 / (K^1.8 + |Q|^1.8) - mu * D
+alpha = 0.28
+k_half = 3.2
+mu = 0.042
+d_min = 0.45
+d_max = 3.20
+d_initial = 0.85
+
+[metabolism]
+# Mantenimiento sublineal (Ley de Kleiber ~3x para premiar Main Bus): U_C = k_m * L * D^0.75
+kleiber_k_m = 0.20
+# Subsidio basal en la raiz primaria (Zero Softlock)
+root_basal_c_subsidy = 1.0
+# Segundos sin Glucosa antes de hibernar una arista
+hibernation_grace_secs = 2.5
+# Glucosa minima en un extremo para despertar una arista hibernada
+wake_c_threshold = 2.5
+
+[trees]
+# Produccion de Glucosa por arbol (Michaelis-Menten): C_out = C_max(copa) * F / (K_m + F)
+c_max_base = 8.5
+k_m = 2.6
+uptake_rate = 0.09
+max_uptake_per_sec = 10.0
+canopy_growth_rate = 0.055
+canopy_decay_rate = 0.004
+# Reciclaje lento de hojarasca (N renovable bajo copa sana)
+litter_n_to_soil_per_sec = 0.45
+litter_n_to_collar_per_sec = 0.28
+
+[extraction]
+# Tasas de extraccion en nodos Extractor (unidades / segundo)
+rate_w = 9.5
+rate_n = 7.0
+# Goteo minimo renovable estilo Factorio cuando un deposito finito llega a 0
+deposit_min_trickle_ratio = 0.15
+# Consumo energetico en Glucosa (C/s) para extraer y bombear contra profundidad
+c_cost_base = 0.45
+c_cost_per_meter = 0.08
+# Eficiencia minima cuando un extractor queda sin Glucosa (nunca bloquea por completo)
+min_unpowered_efficiency = 0.20
+node_capacity_w = 120.0
+node_capacity_n = 120.0
+node_capacity_c = 140.0
+
+[economy]
+# Costo fijo por metro * dureza del estrato (sin inflacion artificial)
+build_cost_n_per_meter = 3.2
+min_build_cost_n = 2.0
+# Colchon de N en la Raiz que los arboles no drenan (reservado para construir)
+root_protected_n_reserve = 28.0
+# Reembolso al podar aristas con clic derecho
+prune_refund_ratio = 0.80
+# Distancia maxima de trazado en pixeles por segmento
+max_segment_px = 460.0
+min_segment_px = 36.0
+# Stock inicial en la Raiz primaria
+initial_w = 50.0
+initial_n = 58.0
+initial_c = 45.0
