@@ -5,12 +5,14 @@ use bevy::{
 };
 use bevy_egui::EguiContexts;
 
+use crate::audio::{AudioEngine, SfxKind};
 use crate::balance::{Balance, BalanceToast};
 use crate::network::{MycelialNetwork, NodeKind, Stock};
 use crate::soil::{
     PathBlockReason, PathCheck, SoilGrid, WORLD_H, WORLD_W, eval_cubic_bezier,
     organic_bezier_points, root_start_pos,
 };
+use crate::vfx::ParticleQueue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BuildTool {
@@ -96,6 +98,7 @@ pub fn camera_controls_system(
     window_q: Query<&Window, With<PrimaryWindow>>,
     mut cam_q: Query<(&Camera, &GlobalTransform, &mut Transform, &mut Projection), With<Camera2d>>,
     mut state: ResMut<InteractionState>,
+    mut pause_menu: ResMut<crate::ui::PauseMenuState>,
 ) {
     let ui_wants_pointer = contexts
         .ctx_mut()
@@ -106,7 +109,11 @@ pub fn camera_controls_system(
         .map(|ctx| ctx.egui_wants_keyboard_input())
         .unwrap_or(false);
 
-    if !ui_wants_keyboard {
+    if keys.just_pressed(KeyCode::Escape) {
+        pause_menu.open = !pause_menu.open;
+    }
+
+    if !ui_wants_keyboard && !pause_menu.open {
         if keys.just_pressed(KeyCode::Digit1) {
             state.tool = BuildTool::Union;
         } else if keys.just_pressed(KeyCode::Digit2) {
@@ -120,7 +127,7 @@ pub fn camera_controls_system(
         }
     }
 
-    if state.paused {
+    if state.paused || pause_menu.open {
         vtime.pause();
     } else {
         vtime.unpause();
@@ -218,7 +225,14 @@ pub fn network_input_system(
     mut network: ResMut<MycelialNetwork>,
     mut state: ResMut<InteractionState>,
     mut toast: ResMut<BalanceToast>,
+    audio: Res<AudioEngine>,
+    mut particles: ResMut<ParticleQueue>,
+    pause_menu: Res<crate::ui::PauseMenuState>,
 ) {
+    if pause_menu.open {
+        state.drag = None;
+        return;
+    }
     let ui_wants_pointer = contexts
         .ctx_mut()
         .map(|ctx| ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui())
@@ -287,7 +301,18 @@ pub fn network_input_system(
             if clicked_same_node && state.tool != BuildTool::Union {
                 let target_kind = state.tool.target_node_kind();
                 match network.upgrade_union_node(drag.source_node, target_kind, &balance) {
-                    Ok(()) => toast.push(format!("Nodo evolucionado a {}", state.tool.label()), false),
+                    Ok(()) => {
+                        if let Some(Some(n)) = network.nodes.get(drag.source_node) {
+                            particles.spawn_burst(
+                                n.pos,
+                                LinearRgba::new(2.2, 1.8, 0.5, 1.0),
+                                16,
+                                95.0,
+                            );
+                        }
+                        audio.play_sfx(SfxKind::EvolveOrgan);
+                        toast.push(format!("Nodo evolucionado a {}", state.tool.label()), false);
+                    }
                     Err(msg) => toast.push(msg, true),
                 }
             } else if drag.path_check.valid && drag.can_afford && !drag.already_connected {
@@ -324,6 +349,13 @@ pub fn network_input_system(
                         balance.physarum.d_initial,
                         drag.cost_n,
                     );
+                    particles.spawn_burst(
+                        drag.target_world,
+                        LinearRgba::new(0.65, 2.35, 1.95, 1.0),
+                        12,
+                        75.0,
+                    );
+                    audio.play_sfx(SfxKind::BuildHypha);
                 }
             }
         }
@@ -334,7 +366,14 @@ pub fn network_input_system(
         if state.drag.is_some() {
             state.drag = None;
         } else if let Some(edge_idx) = network.find_nearest_edge(cursor_world, edge_pick_r) {
+            let mid = network
+                .edges
+                .get(edge_idx)
+                .map(|e| eval_cubic_bezier(e.control_points_bezier, 0.5))
+                .unwrap_or(cursor_world);
             if let Some(refund) = network.prune_edge(edge_idx, balance.economy.prune_refund_ratio) {
+                particles.spawn_burst(mid, LinearRgba::new(2.2, 0.9, 0.4, 1.0), 10, 65.0);
+                audio.play_sfx(SfxKind::Prune);
                 toast.push(format!("Hifa podada (+{refund:.1} N, 80% reembolso)"), false);
             }
         }

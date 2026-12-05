@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
+use crate::audio::AudioEngine;
 use crate::balance::{BALANCE_PATH, Balance, BalanceToast};
 use crate::input::{BuildTool, InteractionState, block_reason_label};
 use crate::network::{MycelialNetwork, NodeKind};
@@ -12,6 +13,11 @@ use crate::soil::{BASE_SURFACE_Y, SoilGrid, WORLD_H};
 pub struct DebugPanelState {
     pub open: bool,
     pub show_milestones: bool,
+}
+
+#[derive(Resource, Default)]
+pub struct PauseMenuState {
+    pub open: bool,
 }
 
 #[derive(Resource, Default)]
@@ -36,8 +42,10 @@ pub fn ui_hud_and_debug_system(
     mut balance: ResMut<Balance>,
     mut toast: ResMut<BalanceToast>,
     mut panel: ResMut<DebugPanelState>,
+    mut pause_menu: ResMut<PauseMenuState>,
     mut actions: ResMut<UiActionQueue>,
     mut interaction: ResMut<InteractionState>,
+    mut audio: ResMut<AudioEngine>,
     network: Res<MycelialNetwork>,
     soil: Res<SoilGrid>,
     season: Res<SeasonState>,
@@ -163,25 +171,23 @@ pub fn ui_hud_and_debug_system(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(pause_menu.open, "Menu [ESC]").clicked() {
+                        pause_menu.open = !pause_menu.open;
+                    }
                     if ui.selectable_label(panel.open, "Balance [F12]").clicked() {
                         panel.open = !panel.open;
                     }
                     if ui.selectable_label(panel.show_milestones, "Objetivos").clicked() {
                         panel.show_milestones = !panel.show_milestones;
                     }
+                    let mute_lbl = if audio.muted { "🔇 [M]" } else { "🔊 [M]" };
                     if ui
-                        .button("Cargar")
-                        .on_hover_text(format!("Cargar desde {DEFAULT_SAVE_PATH}"))
+                        .selectable_label(audio.muted, mute_lbl)
+                        .on_hover_text(format!("Audio ({})", audio.backend_name))
                         .clicked()
                     {
-                        actions.load_requested = true;
-                    }
-                    if ui
-                        .button("Guardar")
-                        .on_hover_text(format!("Guardar en {DEFAULT_SAVE_PATH}"))
-                        .clicked()
-                    {
-                        actions.save_requested = true;
+                        audio.muted = !audio.muted;
+                        audio.sync_settings();
                     }
                 });
             });
@@ -227,7 +233,7 @@ pub fn ui_hud_and_debug_system(
                 ui.separator();
                 ui.label(
                     egui::RichText::new(format!(
-                        "Hifas: {} (hib: {})  |  Arrastrar: Trazar  |  Clic der.: Podar +80% N  |  Espacio: Pausa  |  C: Centrar",
+                        "Hifas: {} (hib: {})  |  Alt: Ver reservas  |  Espacio: Pausa  |  C: Centrar  |  ESC: Menu",
                         tel.active_edges, tel.hibernated_edges
                     ))
                     .size(11.5)
@@ -651,6 +657,51 @@ pub fn ui_hud_and_debug_system(
                 });
             });
         panel.open = open;
+    }
+
+    // 7. Menu modal de pausa [ESC]
+    if pause_menu.open {
+        egui::Window::new("MYCELARIUM — Pausa [ESC]")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(280.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered_justified(|ui| {
+                    if ui.button("Continuar").clicked() {
+                        pause_menu.open = false;
+                    }
+                    ui.add_space(4.0);
+                    if ui.button(format!("Guardar Partida ({DEFAULT_SAVE_PATH})")).clicked() {
+                        actions.save_requested = true;
+                        pause_menu.open = false;
+                    }
+                    if ui.button("Cargar Partida").clicked() {
+                        actions.load_requested = true;
+                        pause_menu.open = false;
+                    }
+                    if ui.button("Nueva Partida").clicked() {
+                        actions.new_game_requested = true;
+                        pause_menu.open = false;
+                    }
+                    ui.separator();
+                    let mut muted = audio.muted;
+                    if ui.checkbox(&mut muted, format!("Silenciar Audio [M] ({})", audio.backend_name)).changed() {
+                        audio.muted = muted;
+                        audio.sync_settings();
+                    }
+                    if ui
+                        .add(egui::Slider::new(&mut audio.volume, 0.0..=1.0).text("Volumen"))
+                        .changed()
+                    {
+                        audio.sync_settings();
+                    }
+                    ui.separator();
+                    if ui.button("Panel de Balance [F12]").clicked() {
+                        panel.open = !panel.open;
+                    }
+                });
+            });
     }
 
     Ok(())

@@ -1,3 +1,4 @@
+mod audio;
 mod balance;
 mod input;
 mod network;
@@ -6,6 +7,7 @@ mod save;
 mod seasons;
 mod soil;
 mod ui;
+mod vfx;
 mod world_surface;
 
 use bevy::{
@@ -18,6 +20,7 @@ use bevy::{
 };
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
+use crate::audio::{AudioEngine, SfxKind, audio_control_system};
 use crate::balance::{Balance, BalanceToast, hot_reload_balance_system};
 use crate::input::{
     InteractionState, camera_controls_system, draw_interaction_gizmos_system, network_input_system,
@@ -34,7 +37,14 @@ use crate::soil::{
     SoilGrid, root_start_pos, setup_soil_system, sync_soil_texture_system,
     update_deposit_sprites_system,
 };
-use crate::ui::{DebugPanelState, UiActionQueue, toggle_debug_panel_system, ui_hud_and_debug_system};
+use crate::ui::{
+    DebugPanelState, PauseMenuState, UiActionQueue, toggle_debug_panel_system,
+    ui_hud_and_debug_system,
+};
+use crate::vfx::{
+    ParticleAssets, ParticleQueue, draw_organ_and_deposit_overlays_system,
+    update_burst_particles_system,
+};
 use crate::world_surface::{setup_surface_world_system, update_surface_world_system};
 
 fn main() {
@@ -51,15 +61,19 @@ fn main() {
         .insert_resource(soil)
         .insert_resource(starter_net)
         .insert_resource(season_state)
+        .insert_resource(AudioEngine::start())
         .init_resource::<MilestonesState>()
         .init_resource::<PrestigeState>()
         .init_resource::<BalanceToast>()
         .init_resource::<NetworkRenderCache>()
         .init_resource::<InteractionState>()
+        .init_resource::<ParticleQueue>()
+        .init_resource::<ParticleAssets>()
         .insert_resource(DebugPanelState {
             open: false,
             show_milestones: true,
         })
+        .init_resource::<PauseMenuState>()
         .init_resource::<UiActionQueue>()
         .add_plugins((
             DefaultPlugins
@@ -101,12 +115,15 @@ fn main() {
                 camera_controls_system,
                 network_input_system,
                 evaluate_milestones_system,
+                audio_control_system,
                 sync_soil_texture_system,
                 update_deposit_sprites_system,
                 sync_network_render_system,
                 update_surface_world_system,
                 update_weather_system,
+                update_burst_particles_system,
                 draw_interaction_gizmos_system,
+                draw_organ_and_deposit_overlays_system,
             )
                 .chain(),
         )
@@ -184,11 +201,14 @@ fn handle_ui_actions_system(
 fn evaluate_milestones_system(
     network: Res<MycelialNetwork>,
     soil: Res<SoilGrid>,
-    season: Res<SeasonState>,
+    mut season: ResMut<SeasonState>,
     mut milestones: ResMut<MilestonesState>,
     mut toast: ResMut<BalanceToast>,
+    audio: Res<AudioEngine>,
+    mut particles: ResMut<ParticleQueue>,
 ) {
-    if let Some(new_season) = season.just_changed {
+    if let Some(new_season) = season.just_changed.take() {
+        audio.play_sfx(SfxKind::SeasonChange);
         toast.push(
             format!("Comienza {} (Ano {})", new_season.label(), season.year),
             false,
@@ -196,6 +216,13 @@ fn evaluate_milestones_system(
     }
     let completed = milestones.evaluate(&network, &soil, &season);
     if let Some(last) = completed.last() {
+        audio.play_sfx(SfxKind::Milestone);
+        particles.spawn_burst(
+            root_start_pos(),
+            LinearRgba::new(2.8, 2.2, 0.55, 1.0),
+            22,
+            135.0,
+        );
         toast.push(format!("Hito completado: {last}"), false);
     }
 }
