@@ -17,14 +17,6 @@ impl Locus1 {
             Locus1::Hidrofila => "Hidrofila (Freatica)",
         }
     }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Locus1::Estandar => "Sin modificadores",
-            Locus1::Litofaga => "Atraviesa roca dura (2.2x N en roca), +30% M | -15% W",
-            Locus1::Hidrofila => "+40% extraccion W | -20% extraccion N",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -43,14 +35,6 @@ impl Locus2 {
             Locus2::Austero => "Austero (Bajo Upkeep)",
         }
     }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Locus2::Elastico => "Sin modificadores",
-            Locus2::Rizomorfo => "+45% diametro max y +30% capacidad c_q | +25% upkeep",
-            Locus2::Austero => "-35% upkeep Kleiber | -20% capacidad c_q",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -67,14 +51,6 @@ impl Locus3 {
             Locus3::Mutualista => "Mutualista",
             Locus3::Esclerotica => "Esclerotica",
             Locus3::Depredadora => "Depredadora",
-        }
-    }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Locus3::Mutualista => "+25% C_max arboreo y +40% hojarasca | -20% bombeo extractor",
-            Locus3::Esclerotica => "+65% capacidad en Esclerocio | -15% alpha Physarum",
-            Locus3::Depredadora => "+50% radio y +50% N en Hongo Carnivoro | -15% C_max arboreo",
         }
     }
 }
