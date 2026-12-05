@@ -141,6 +141,9 @@ pub struct DepositSprite {
 #[derive(Component)]
 pub struct RockBoulderSprite;
 
+#[derive(Component)]
+pub struct SoilPropSprite;
+
 /// Posiciones canonicas de la Raiz inicial y los 2 arboles en superficie.
 pub fn root_start_pos() -> Vec2 {
     Vec2::new(0.0, surface_y_at(0.0) - 165.0)
@@ -684,13 +687,14 @@ impl SoilGrid {
                 let gy = (py / scale).min(GRID_H - 1);
                 let cell = &self.cells[gy * GRID_W + gx];
 
-                // Textura granular sutil determinista
+                // Textura geologica artesanal: granulo fino, estrias sedimentarias de 2 frecuencias y vetas
                 let grain = hash2_f32(px as i32, py as i32, 919u32.wrapping_add(seed_mix)) - 0.5;
-                let band = ((world_y * 0.045
-                    + fbm_2d(world_x * 0.008, world_y * 0.008, 707u32.wrapping_add(seed_mix)) * 2.4)
-                    .sin())
-                    * 0.5
-                    + 0.5;
+                let pebble = hash2_f32(px as i32 / 2, py as i32 / 2, 613u32.wrapping_add(seed_mix));
+                let strata_wave =
+                    fbm_2d(world_x * 0.008, world_y * 0.008, 707u32.wrapping_add(seed_mix)) * 2.8;
+                let band_broad = ((world_y * 0.042 + strata_wave).sin()) * 0.5 + 0.5;
+                let band_fine = ((world_y * 0.135 + strata_wave * 1.4).sin()) * 0.5 + 0.5;
+                let band = band_broad * 0.68 + band_fine * 0.32;
 
                 // Transicion organica entre estratos segun profundidad real del subpixel
                 let depth_px = surf - world_y;
@@ -699,17 +703,33 @@ impl SoilGrid {
                 let t_clay = ((depth_px - (clay_start - 26.0)) / 52.0).clamp(0.0, 1.0);
                 let t_lime = ((depth_px - (lime_start - 30.0)) / 60.0).clamp(0.0, 1.0);
 
-                let humus = Vec3::new(0.044, 0.031, 0.023);
-                let clay = Vec3::new(0.056, 0.035, 0.030);
-                let lime = Vec3::new(0.030, 0.038, 0.055);
+                let humus = Vec3::new(0.052, 0.036, 0.025);
+                let clay = Vec3::new(0.068, 0.041, 0.033);
+                let lime = Vec3::new(0.036, 0.043, 0.058);
                 let mut col = humus.lerp(clay, t_clay).lerp(lime, t_lime);
-                let var = 0.015 * band + 0.008 * grain;
-                col += Vec3::new(var, var * 0.85, var * 0.80);
+                let var = 0.017 * band + 0.010 * grain;
+                col += Vec3::new(var, var * 0.85, var * 0.78);
+
+                // Guijarros de tinta sutiles y raicillas en Humus somero
+                if pebble > 0.93 {
+                    col *= 0.80;
+                }
+                if depth_px < 170.0 {
+                    let fiber = fbm_2d(world_x * 0.032, world_y * 0.012, 433u32.wrapping_add(seed_mix));
+                    if (fiber - 0.52).abs() < 0.035 {
+                        let w = (1.0 - depth_px / 170.0) * 0.22;
+                        col = col.lerp(Vec3::new(0.095, 0.072, 0.044), w);
+                    }
+                }
+                // Vetas calciticas finas en Caliza profunda
+                if t_lime > 0.35 && band_fine > 0.92 {
+                    col += Vec3::new(0.012, 0.013, 0.016) * t_lime;
+                }
 
                 // Borde de humus/cesped superior justo debajo de la superficie
                 if depth_px < 18.0 {
                     let t = 1.0 - (depth_px / 18.0);
-                    col = col.lerp(Vec3::new(0.042, 0.105, 0.045), t * 0.65);
+                    col = col.lerp(Vec3::new(0.048, 0.112, 0.046), t * 0.65);
                 }
 
                 // Humedad sutil oscurece ligeramente el tono hacia azulado
@@ -719,72 +739,58 @@ impl SoilGrid {
 
                 let (mut r, mut g, mut b) = (col.x, col.y, col.z);
 
-                // Rocas obstaculo con contorno suavizado + relieve geologico
+                // Oclusion ambiental terrosa + rocas obstaculo con contorno suavizado
                 let rock_field = sample_rock_smooth(f_gx, f_gy)
                     + (fbm_2d(world_x * 0.035, world_y * 0.035, 811u32.wrapping_add(seed_mix)) - 0.5) * 0.28;
+                if rock_field > 0.34 && rock_field <= 0.50 {
+                    let ao = ((rock_field - 0.34) / 0.16).clamp(0.0, 1.0) * 0.32;
+                    r *= 1.0 - ao;
+                    g *= 1.0 - ao;
+                    b *= 1.0 - ao;
+                }
                 if rock_field > 0.48 {
                     let edge_blend = ((rock_field - 0.48) / 0.16).clamp(0.0, 1.0);
                     let rock_above = sample_rock_smooth(f_gx, f_gy - 0.45);
                     let rock_below = sample_rock_smooth(f_gx, f_gy + 0.45);
                     let bevel = (1.0 + (rock_below - rock_above) * 0.45).clamp(0.68, 1.42);
                     let stone_var = 0.018 * grain + 0.014 * band;
-                    let sr = (0.112 + stone_var) * bevel;
-                    let sg = (0.124 + stone_var) * bevel;
-                    let sb = (0.156 + stone_var) * bevel;
+                    let sr = (0.058 + stone_var * 0.7) * bevel;
+                    let sg = (0.055 + stone_var * 0.7) * bevel;
+                    let sb = (0.057 + stone_var * 0.7) * bevel;
                     r = r + (sr - r) * edge_blend;
                     g = g + (sg - g) * edge_blend;
                     b = b + (sb - b) * edge_blend;
                 }
 
-                // Depositos finitos luminiscentes (Agua y Nitrogeno)
+                // Nicho de tierra excavada y mancha humeda organica tras frutos/vetas (sin anillos neon)
                 let p = Vec2::new(world_x, world_y);
                 for dep in &self.deposits {
                     let dist = p.distance(dep.pos);
-                    if dist < dep.radius * 1.45 {
+                    if dist < dep.radius * 1.28 {
                         let ratio = dep.ratio();
-                        let norm = (dist / dep.radius).clamp(0.0, 1.45);
-                        let core = (1.0 - norm).clamp(0.0, 1.0);
-                        let halo = ((1.45 - norm) / 1.45).clamp(0.0, 1.0).powf(2.4);
-                        let active = 0.12 + 0.88 * ratio;
-                        let intensity = (core.powf(1.2) * 0.85 + halo * 0.35) * active;
+                        let norm = (dist / dep.radius).clamp(0.0, 1.28);
+                        let alcove = (1.0 - norm / 1.15).clamp(0.0, 1.0);
+                        let damp = alcove.powf(1.6) * 0.38;
+                        r *= 1.0 - damp;
+                        g *= 1.0 - damp;
+                        b *= 1.0 - damp * 0.85;
 
+                        let tint = alcove.powf(1.8) * (0.15 + 0.35 * ratio);
                         match dep.kind {
                             DepositKind::Water => {
-                                r += intensity * 0.10;
-                                g += intensity * 0.42;
-                                b += intensity * 0.82;
+                                r += tint * 0.02;
+                                g += tint * 0.08;
+                                b += tint * 0.14;
                             }
                             DepositKind::Nitrogen => {
-                                r += intensity * 0.06;
-                                g += intensity * 0.68;
-                                b += intensity * 0.56;
+                                r += tint * 0.06;
+                                g += tint * 0.11;
+                                b += tint * 0.07;
                             }
                             DepositKind::Minerals => {
-                                r += intensity * 0.62;
-                                g += intensity * 0.18;
-                                b += intensity * 0.88;
-                            }
-                        }
-
-                        // Anillo sutil marcando el contorno del deposito
-                        if (norm - 0.95).abs() < 0.07 {
-                            let ring = (1.0 - (norm - 0.95).abs() / 0.07) * 0.28 * active;
-                            match dep.kind {
-                                DepositKind::Water => {
-                                    r += ring * 0.35;
-                                    g += ring * 0.70;
-                                    b += ring * 1.0;
-                                }
-                                DepositKind::Nitrogen => {
-                                    r += ring * 0.25;
-                                    g += ring * 0.95;
-                                    b += ring * 0.80;
-                                }
-                                DepositKind::Minerals => {
-                                    r += ring * 0.85;
-                                    g += ring * 0.35;
-                                    b += ring * 1.0;
-                                }
+                                r += tint * 0.11;
+                                g += tint * 0.05;
+                                b += tint * 0.14;
                             }
                         }
                     }
@@ -840,20 +846,24 @@ pub fn setup_soil_system(
 }
 
 fn spawn_soil_overlays(commands: &mut Commands, soil: &SoilGrid, sprites: &GameSprites) {
-    // Sprites HD de depositos finitos (Agua, Nitrogeno y Minerales)
+    // Sprites artesanales de frutos de agua, nodulos de humus y geodas de minerales
     for (idx, dep) in soil.deposits.iter().enumerate() {
         let (img, base_size) = match dep.kind {
-            DepositKind::Water => (
-                sprites.deposit_water.clone(),
-                Vec2::new(dep.radius * 2.20, dep.radius * 2.10),
-            ),
+            DepositKind::Water => {
+                let tex = if idx % 2 == 0 {
+                    sprites.deposit_water.clone()
+                } else {
+                    sprites.deposit_water_alt.clone()
+                };
+                (tex, Vec2::new(dep.radius * 2.15, dep.radius * 2.25))
+            }
             DepositKind::Nitrogen => (
                 sprites.deposit_nitrogen.clone(),
-                Vec2::new(dep.radius * 2.18, dep.radius * 2.14),
+                Vec2::new(dep.radius * 2.22, dep.radius * 2.18),
             ),
             DepositKind::Minerals => (
                 sprites.deposit_mineral.clone(),
-                Vec2::new(dep.radius * 2.18, dep.radius * 2.14),
+                Vec2::new(dep.radius * 2.20, dep.radius * 2.20),
             ),
         };
         commands.spawn((
@@ -863,7 +873,7 @@ fn spawn_soil_overlays(commands: &mut Commands, soil: &SoilGrid, sprites: &GameS
             },
             Sprite {
                 image: img,
-                color: Color::LinearRgba(LinearRgba::new(1.08, 1.12, 1.15, 0.96)),
+                color: Color::srgba(0.95, 0.94, 0.91, 0.98),
                 custom_size: Some(base_size),
                 ..default()
             },
@@ -871,10 +881,11 @@ fn spawn_soil_overlays(commands: &mut Commands, soil: &SoilGrid, sprites: &GameS
         ));
     }
 
-    // Overlays de rocas esculpidas sobre nucleos de celdas rocosas del grid 150x112
+    // Overlays de rocas variadas (3 siluetas en tinta) sobre nucleos rocosos del grid
     for gy in (26..GRID_H - 2).step_by(4) {
         for gx in (2..GRID_W - 2).step_by(5) {
-            if !soil.cells[gy * GRID_W + gx].is_rock {
+            let cell = soil.cells[gy * GRID_W + gx];
+            if !cell.is_rock {
                 continue;
             }
             // Verificar nucleo rocoso (al menos 4 vecinos rocosos en 3x3)
@@ -888,7 +899,7 @@ fn spawn_soil_overlays(commands: &mut Commands, soil: &SoilGrid, sprites: &GameS
                     }
                 }
             }
-            if rock_neighbors < 4 {
+            if rock_neighbors < 2 {
                 continue;
             }
 
@@ -900,25 +911,76 @@ fn spawn_soil_overlays(commands: &mut Commands, soil: &SoilGrid, sprites: &GameS
             let pos = SoilGrid::cell_center(gx, gy);
             let flip_x = (h & 1) == 1;
             let scale = 0.78 + ((h >> 8) & 255) as f32 / 255.0 * 0.48;
-            let rot = (((h >> 16) & 255) as f32 / 255.0 - 0.5) * 0.24;
+            let rot = (((h >> 16) & 255) as f32 / 255.0 - 0.5) * 0.22;
 
-            let (img, size) = if (h >> 2) & 1 == 0 {
-                (sprites.rock_boulder_a.clone(), Vec2::new(66.0, 63.0) * scale)
-            } else {
-                (sprites.rock_boulder_b.clone(), Vec2::new(82.0, 52.0) * scale)
+            let (img, size) = match ((h >> 2) % 3, cell.stratum) {
+                (1, _) | (_, Stratum::Caliza) if (h >> 2) % 3 != 2 => {
+                    (sprites.rock_boulder_b.clone(), Vec2::new(92.0, 50.0) * scale)
+                }
+                (2, _) => (sprites.rock_boulder_c.clone(), Vec2::new(62.0, 78.0) * scale),
+                _ => (sprites.rock_boulder_a.clone(), Vec2::new(72.0, 62.0) * scale),
+            };
+            let rock_tint = match cell.stratum {
+                Stratum::Humus => Color::srgba(0.84, 0.80, 0.75, 0.94),
+                Stratum::Arcilla => Color::srgba(0.86, 0.77, 0.72, 0.94),
+                Stratum::Caliza | Stratum::Air => Color::srgba(0.76, 0.82, 0.90, 0.94),
             };
 
             commands.spawn((
                 RockBoulderSprite,
                 Sprite {
                     image: img,
-                    color: Color::srgba(0.68, 0.74, 0.84, 0.90),
+                    color: rock_tint,
                     flip_x,
                     custom_size: Some(size),
                     ..default()
                 },
                 Transform::from_xyz(pos.x, pos.y, -2.6).with_rotation(Quat::from_rotation_z(rot)),
             ));
+        }
+    }
+
+    // Raices fosiles y maderas enterradas en Humus/Arcilla de fondo para dar narrativa geologica
+    let root_pos = root_start_pos();
+    let mut prop_count = 0usize;
+    for gy in (28..74).step_by(7) {
+        for gx in (8..GRID_W - 8).step_by(11) {
+            if prop_count >= 20 {
+                break;
+            }
+            let h = hash_u32(
+                (gx as u32).wrapping_mul(1_597_334_677)
+                    ^ (gy as u32).wrapping_mul(3_812_015_801)
+                    ^ soil_seed_mix(soil.seed),
+            );
+            if h % 3 != 0 {
+                continue;
+            }
+            let cell = soil.cells[gy * GRID_W + gx];
+            if cell.is_rock || !matches!(cell.stratum, Stratum::Humus | Stratum::Arcilla) {
+                continue;
+            }
+            let pos = SoilGrid::cell_center(gx, gy);
+            if pos.distance(root_pos) < 150.0
+                || soil.deposits.iter().any(|d| pos.distance(d.pos) < d.radius + 70.0)
+            {
+                continue;
+            }
+            let flip_x = (h >> 3) & 1 == 1;
+            let scale = 0.75 + ((h >> 10) & 255) as f32 / 255.0 * 0.45;
+            let rot = (((h >> 18) & 255) as f32 / 255.0 - 0.5) * 0.35;
+            commands.spawn((
+                SoilPropSprite,
+                Sprite {
+                    image: sprites.rock_fossil_root.clone(),
+                    color: Color::srgba(0.62, 0.56, 0.50, 0.72),
+                    flip_x,
+                    custom_size: Some(Vec2::new(78.0, 68.0) * scale),
+                    ..default()
+                },
+                Transform::from_xyz(pos.x, pos.y, -3.6).with_rotation(Quat::from_rotation_z(rot)),
+            ));
+            prop_count += 1;
         }
     }
 }
@@ -929,6 +991,7 @@ pub fn sync_soil_sprites_system(
     sprites: Res<GameSprites>,
     old_deposits: Query<Entity, With<DepositSprite>>,
     old_rocks: Query<Entity, With<RockBoulderSprite>>,
+    old_props: Query<Entity, With<SoilPropSprite>>,
 ) {
     if !soil.sprites_dirty {
         return;
@@ -937,6 +1000,9 @@ pub fn sync_soil_sprites_system(
         commands.entity(entity).despawn();
     }
     for entity in &old_rocks {
+        commands.entity(entity).despawn();
+    }
+    for entity in &old_props {
         commands.entity(entity).despawn();
     }
     spawn_soil_overlays(&mut commands, &soil, &sprites);
@@ -954,12 +1020,15 @@ pub fn update_deposit_sprites_system(
             continue;
         };
         let ratio = dep.ratio();
-        let breathe = 1.0 + (t * 1.8 + ds.deposit_idx as f32 * 1.3).sin() * 0.025 * ratio;
-        let s = (0.58 + 0.42 * ratio) * breathe;
+        let breathe = 1.0 + (t * 1.4 + ds.deposit_idx as f32 * 1.3).sin() * 0.020 * ratio;
+        let s = (0.64 + 0.36 * ratio) * breathe;
         tf.scale = Vec3::splat(s);
-        let lum = 0.35 + 0.82 * ratio;
-        let alpha = 0.38 + 0.58 * ratio;
-        sprite.color = Color::LinearRgba(LinearRgba::new(lum, lum * 1.04, lum * 1.08, alpha));
+        if dep.kind == DepositKind::Water {
+            tf.rotation = Quat::from_rotation_z((t * 1.1 + ds.deposit_idx as f32).sin() * 0.032 * ratio);
+        }
+        let shade = 0.44 + 0.54 * ratio;
+        let alpha = 0.52 + 0.46 * ratio;
+        sprite.color = Color::srgba(shade * 0.97, shade * 0.96, shade * 0.94, alpha);
         let _ = ds.base_size;
     }
 }

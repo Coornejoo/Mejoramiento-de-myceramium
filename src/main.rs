@@ -3,6 +3,7 @@ mod balance;
 mod genetics;
 mod input;
 mod network;
+mod npcs;
 mod render;
 mod save;
 mod seasons;
@@ -73,6 +74,7 @@ fn main() {
         .init_resource::<ParticleQueue>()
         .init_resource::<ParticleAssets>()
         .init_resource::<FloatingTextQueue>()
+        .init_resource::<npcs::NpcWorldState>()
         .insert_resource(DebugPanelState {
             open: false,
             show_milestones: true,
@@ -106,6 +108,7 @@ fn main() {
                     setup_soil_system,
                     setup_surface_world_system,
                     setup_weather_system,
+                    npcs::setup_npcs_system,
                 ),
             )
                 .chain(),
@@ -127,6 +130,8 @@ fn main() {
                 sync_network_render_system,
                 update_surface_world_system,
                 update_weather_system,
+                npcs::update_npcs_system,
+                npcs::interact_npcs_system,
                 update_burst_particles_system,
                 draw_interaction_gizmos_system,
                 draw_organ_and_deposit_overlays_system,

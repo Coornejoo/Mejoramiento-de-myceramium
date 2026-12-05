@@ -78,6 +78,7 @@ pub struct UiGameSnapshot<'w, 's> {
     milestones: Res<'w, MilestonesState>,
     prestige: Res<'w, PrestigeState>,
     float_texts: Res<'w, FloatingTextQueue>,
+    npcs: Res<'w, crate::npcs::NpcWorldState>,
     cam_q: Query<
         'w,
         's,
@@ -177,7 +178,7 @@ pub fn ui_hud_and_debug_system(
 
     // 0. Popups flotantes en coordenadas de mundo (sin bloquear puntero)
     if let Ok((camera, cam_gtf, _, _)) = cam_q.single()
-        && !snap.float_texts.items.is_empty()
+        && (!snap.float_texts.items.is_empty() || !snap.npcs.active_bubbles.is_empty())
     {
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Background,
@@ -207,6 +208,65 @@ pub fn ui_hud_and_debug_system(
                         item.color[2],
                         alpha,
                     ),
+                );
+            }
+        }
+
+        // Globos de dialogo artesanales de los NPCs viajeros
+        for (world_pos, speaker, line, ratio) in &snap.npcs.active_bubbles {
+            if let Ok(vp) = camera.world_to_viewport(cam_gtf, world_pos.extend(0.0)) {
+                let a = (ratio * 242.0).clamp(0.0, 242.0) as u8;
+                let title_galley = painter.layout_no_wrap(
+                    speaker.clone(),
+                    egui::FontId::proportional(10.5),
+                    egui::Color32::from_rgba_unmultiplied(238, 198, 118, a),
+                );
+                let body_galley = painter.layout(
+                    line.clone(),
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::from_rgba_unmultiplied(234, 232, 222, a),
+                    205.0,
+                );
+                let pad = egui::vec2(10.0, 7.0);
+                let w = title_galley.size().x.max(body_galley.size().x) + pad.x * 2.0;
+                let h = title_galley.size().y + body_galley.size().y + pad.y * 2.0 + 3.0;
+                let tip = egui::pos2(vp.x, vp.y);
+                let bubble_rect = egui::Rect::from_min_size(
+                    egui::pos2(tip.x - w * 0.5, tip.y - h - 7.0),
+                    egui::vec2(w, h),
+                );
+                painter.rect_filled(
+                    bubble_rect,
+                    8.0,
+                    egui::Color32::from_rgba_unmultiplied(22, 18, 16, a),
+                );
+                painter.rect_stroke(
+                    bubble_rect,
+                    8.0,
+                    egui::Stroke::new(
+                        1.1,
+                        egui::Color32::from_rgba_unmultiplied(128, 104, 74, a),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(tip.x - 5.0, bubble_rect.bottom()),
+                        egui::pos2(tip.x + 5.0, bubble_rect.bottom()),
+                        tip,
+                    ],
+                    egui::Color32::from_rgba_unmultiplied(22, 18, 16, a),
+                    egui::Stroke::NONE,
+                ));
+                painter.galley(
+                    bubble_rect.min + pad,
+                    title_galley,
+                    egui::Color32::WHITE,
+                );
+                painter.galley(
+                    egui::pos2(bubble_rect.left() + pad.x, bubble_rect.top() + pad.y + 14.0),
+                    body_galley,
+                    egui::Color32::WHITE,
                 );
             }
         }
@@ -416,7 +476,7 @@ pub fn ui_hud_and_debug_system(
         });
 
     // 4. IZQUIERDA: Minimapa Geologico Interactivo
-    draw_geological_minimap(ctx, cam_q, soil, network, interaction);
+    draw_geological_minimap(ctx, cam_q, soil, network, &snap.npcs, interaction);
 
     // 5. DERECHA: Tarjeta de Ecosistema y Objetivos
     if panel.show_milestones {
@@ -561,6 +621,7 @@ fn draw_geological_minimap(
     >,
     soil: &SoilGrid,
     network: &MycelialNetwork,
+    npcs: &crate::npcs::NpcWorldState,
     interaction: &mut InteractionState,
 ) {
     let (cam_y, view_half_h) = cam_q
@@ -703,6 +764,20 @@ fn draw_geological_minimap(
                         let mp = egui::pos2(x_to_map(mother.pos.x), y_to_map(mother.pos.y));
                         painter.circle_filled(mp, 4.0, egui::Color32::from_rgb(218, 130, 255));
                         painter.circle_stroke(mp, 5.5, egui::Stroke::new(1.0, BIO_AMBER));
+                    }
+                    if let Some(bp) = npcs.botanist_pos {
+                        painter.circle_filled(
+                            egui::pos2(x_to_map(bp.x), y_to_map(bp.y)),
+                            2.5,
+                            egui::Color32::from_rgb(162, 226, 148),
+                        );
+                    }
+                    if let Some(mp) = npcs.mole_pos {
+                        painter.circle_filled(
+                            egui::pos2(x_to_map(mp.x), y_to_map(mp.y)),
+                            2.5,
+                            egui::Color32::from_rgb(238, 184, 96),
+                        );
                     }
 
                     // Marco de camara actual

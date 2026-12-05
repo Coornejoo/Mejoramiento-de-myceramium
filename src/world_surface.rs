@@ -3,7 +3,7 @@ use bevy::{
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
     sprite::Anchor,
-    sprite_render::ColorMaterial,
+    sprite_render::{AlphaMode2d, ColorMaterial},
 };
 
 use crate::network::MycelialNetwork;
@@ -16,6 +16,7 @@ pub enum SeasonalTintLayer {
     Sky,
     Hills,
     Moss,
+    LightShafts,
 }
 
 #[derive(Default)]
@@ -24,7 +25,14 @@ pub struct SeasonalAtmosphere {
     pub hills: Vec3,
     pub moss: Vec3,
     pub canopy: Vec3,
+    pub shafts: LinearRgba,
     pub initialized: bool,
+}
+
+#[derive(Component)]
+pub struct PerchedOwlVisual {
+    pub tree_idx: usize,
+    pub anchor_offset: Vec2,
 }
 
 #[derive(Component)]
@@ -89,6 +97,11 @@ pub fn setup_surface_world_system(
     let sky_mat = materials.add(ColorMaterial::from_color(Color::WHITE));
     let hills_mat = materials.add(ColorMaterial::from_color(Color::WHITE));
     let moss_mat = materials.add(ColorMaterial::from_color(Color::WHITE));
+    let shafts_mat = materials.add(ColorMaterial {
+        color: Color::srgba(1.0, 1.0, 1.0, 0.06),
+        alpha_mode: AlphaMode2d::Blend,
+        ..default()
+    });
 
     commands.spawn((
         SeasonalTintLayer::Sky,
@@ -97,7 +110,14 @@ pub fn setup_surface_world_system(
         Transform::from_xyz(0.0, 0.0, -10.0),
     ));
 
-    // 2. Silueta de colinas boscosas detras del horizonte
+    // 2. Silueta lejana de bosque de pinos y frondosas + colinas detras del horizonte
+    commands.spawn((
+        SeasonalTintLayer::Hills,
+        Mesh2d(meshes.add(build_distant_forest_mesh())),
+        MeshMaterial2d(hills_mat.clone()),
+        Transform::from_xyz(0.0, 0.0, -9.1),
+    ));
+
     commands.spawn((
         SeasonalTintLayer::Hills,
         Mesh2d(meshes.add(build_hills_mesh())),
@@ -105,12 +125,25 @@ pub fn setup_surface_world_system(
         Transform::from_xyz(0.0, 0.0, -8.5),
     ));
 
-    // 3. Franja de musgo/cesped siguiendo surface_y_at(x)
+    // Haces tenues de luz filtrandose por la copa del bosque
+    commands.spawn((
+        SeasonalTintLayer::LightShafts,
+        Mesh2d(meshes.add(build_light_shafts_mesh())),
+        MeshMaterial2d(shafts_mat),
+        Transform::from_xyz(0.0, 0.0, -6.2),
+    ));
+
+    // 3. Franja de musgo/cesped + raicillas colgantes bajo la tierra
     commands.spawn((
         SeasonalTintLayer::Moss,
         Mesh2d(meshes.add(build_surface_moss_mesh())),
         MeshMaterial2d(moss_mat),
         Transform::from_xyz(0.0, 0.0, -3.5),
+    ));
+    commands.spawn((
+        Mesh2d(meshes.add(build_hanging_rootlets_mesh())),
+        MeshMaterial2d(materials.add(ColorMaterial::from_color(Color::WHITE))),
+        Transform::from_xyz(0.0, 0.0, -3.4),
     ));
 
     // 4. Dos arboles botánicos HD procesados por agent-sprite-forge:
@@ -129,6 +162,22 @@ pub fn setup_surface_world_system(
         },
         Anchor::BOTTOM_CENTER,
         Transform::from_xyz(oak_x, oak_y, -1.8),
+    ));
+
+    // Buho silencioso posado sobre una rama del Roble
+    commands.spawn((
+        PerchedOwlVisual {
+            tree_idx: 0,
+            anchor_offset: Vec2::new(-42.0, 148.0),
+        },
+        Sprite {
+            image: sprites.npc_owl.clone(),
+            color: Color::srgba(0.92, 0.90, 0.86, 0.96),
+            custom_size: Some(Vec2::new(28.0, 40.0)),
+            ..default()
+        },
+        Anchor::BOTTOM_CENTER,
+        Transform::from_xyz(oak_x - 42.0, oak_y + 148.0, -1.65),
     ));
 
     let wil_x = positions[1].x;
@@ -240,36 +289,69 @@ pub fn update_surface_world_system(
     mut atm: Local<SeasonalAtmosphere>,
     layer_q: Query<(&SeasonalTintLayer, &MeshMaterial2d<ColorMaterial>)>,
     spore_mat_q: Query<&MeshMaterial2d<ColorMaterial>, (With<AmbientSpore>, Without<SeasonalTintLayer>)>,
-    mut oak_q: Query<(&OakTreeVisual, &mut Transform, &mut Sprite), Without<WillowTreeVisual>>,
-    mut willow_q: Query<(&WillowTreeVisual, &mut Transform, &mut Sprite), Without<OakTreeVisual>>,
-    mut spore_q: Query<(&AmbientSpore, &mut Transform), (Without<OakTreeVisual>, Without<WillowTreeVisual>)>,
+    mut oak_q: Query<
+        (&OakTreeVisual, &mut Transform, &mut Sprite),
+        (
+            Without<WillowTreeVisual>,
+            Without<PerchedOwlVisual>,
+            Without<AmbientSpore>,
+        ),
+    >,
+    mut willow_q: Query<
+        (&WillowTreeVisual, &mut Transform, &mut Sprite),
+        (
+            Without<OakTreeVisual>,
+            Without<PerchedOwlVisual>,
+            Without<AmbientSpore>,
+        ),
+    >,
+    mut owl_q: Query<
+        (&PerchedOwlVisual, &mut Transform),
+        (
+            Without<OakTreeVisual>,
+            Without<WillowTreeVisual>,
+            Without<AmbientSpore>,
+        ),
+    >,
+    mut spore_q: Query<
+        (&AmbientSpore, &mut Transform),
+        (
+            Without<OakTreeVisual>,
+            Without<WillowTreeVisual>,
+            Without<PerchedOwlVisual>,
+        ),
+    >,
 ) {
     let t = time.elapsed_secs();
 
-    let (tgt_sky, tgt_hills, tgt_moss, tgt_canopy) = match season.current {
+    let (tgt_sky, tgt_hills, tgt_moss, tgt_canopy, tgt_shafts) = match season.current {
         Season::Spring => (
             Vec3::new(1.00, 1.06, 1.10),
             Vec3::new(0.95, 1.10, 1.05),
             Vec3::new(0.96, 1.20, 0.96),
             Vec3::new(0.98, 1.05, 0.98),
+            LinearRgba::new(0.55, 0.85, 0.88, 0.06),
         ),
         Season::Summer => (
             Vec3::new(1.42, 1.18, 0.92),
             Vec3::new(1.24, 1.14, 0.86),
             Vec3::new(1.24, 1.30, 0.80),
             Vec3::new(1.12, 1.10, 0.86),
+            LinearRgba::new(1.15, 0.95, 0.45, 0.09),
         ),
         Season::Autumn => (
             Vec3::new(1.68, 0.96, 0.76),
             Vec3::new(1.45, 0.86, 0.70),
             Vec3::new(1.88, 0.86, 0.46),
             Vec3::new(1.36, 0.82, 0.54),
+            LinearRgba::new(1.10, 0.65, 0.35, 0.07),
         ),
         Season::Winter => (
             Vec3::new(1.18, 1.36, 1.62),
             Vec3::new(1.08, 1.24, 1.48),
             Vec3::new(1.75, 1.88, 2.12),
             Vec3::new(0.86, 0.95, 1.18),
+            LinearRgba::new(0.65, 0.82, 1.08, 0.05),
         ),
     };
 
@@ -278,6 +360,7 @@ pub fn update_surface_world_system(
         atm.hills = tgt_hills;
         atm.moss = tgt_moss;
         atm.canopy = tgt_canopy;
+        atm.shafts = tgt_shafts;
         atm.initialized = true;
     } else {
         let s = (time.delta_secs() * 1.4).clamp(0.0, 1.0);
@@ -285,16 +368,23 @@ pub fn update_surface_world_system(
         atm.hills = atm.hills.lerp(tgt_hills, s);
         atm.moss = atm.moss.lerp(tgt_moss, s);
         atm.canopy = atm.canopy.lerp(tgt_canopy, s);
+        atm.shafts = LinearRgba::new(
+            atm.shafts.red + (tgt_shafts.red - atm.shafts.red) * s,
+            atm.shafts.green + (tgt_shafts.green - atm.shafts.green) * s,
+            atm.shafts.blue + (tgt_shafts.blue - atm.shafts.blue) * s,
+            atm.shafts.alpha + (tgt_shafts.alpha - atm.shafts.alpha) * s,
+        );
     }
 
     for (layer, mat_handle) in &layer_q {
-        let c = match layer {
-            SeasonalTintLayer::Sky => atm.sky,
-            SeasonalTintLayer::Hills => atm.hills,
-            SeasonalTintLayer::Moss => atm.moss,
+        let col = match layer {
+            SeasonalTintLayer::Sky => LinearRgba::new(atm.sky.x, atm.sky.y, atm.sky.z, 1.0),
+            SeasonalTintLayer::Hills => LinearRgba::new(atm.hills.x, atm.hills.y, atm.hills.z, 1.0),
+            SeasonalTintLayer::Moss => LinearRgba::new(atm.moss.x, atm.moss.y, atm.moss.z, 1.0),
+            SeasonalTintLayer::LightShafts => atm.shafts,
         };
         if let Some(mut mat) = materials.get_mut(&mat_handle.0) {
-            mat.color = Color::LinearRgba(LinearRgba::new(c.x, c.y, c.z, 1.0));
+            mat.color = Color::LinearRgba(col);
         }
     }
 
@@ -355,6 +445,20 @@ pub fn update_surface_world_system(
         } else {
             sprite.color = Color::srgba(0.90, 0.90, 0.92, (1.0 - bloom_t * 0.92).clamp(0.0, 1.0));
         }
+    }
+
+    for (owl, mut tf) in &mut owl_q {
+        let pos = tree_positions()[owl.tree_idx.min(1)];
+        let health = network
+            .trees
+            .get(owl.tree_idx)
+            .map(|tr| tr.canopy_health)
+            .unwrap_or(0.6);
+        let growth_scale = 0.82 + 0.26 * health;
+        let tilt = (t * 0.72).sin() * 0.025 + (t * 0.35).cos() * 0.02;
+        tf.translation.x = pos.x + owl.anchor_offset.x * growth_scale;
+        tf.translation.y = (surface_y_at(pos.x) - 10.0) + owl.anchor_offset.y * growth_scale;
+        tf.rotation = Quat::from_rotation_z(tilt);
     }
 
     for (spore, mut tf) in &mut spore_q {
@@ -427,6 +531,122 @@ fn build_surface_moss_mesh() -> Mesh {
             let base = (i * 2) as u32;
             indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
         }
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+
+fn build_distant_forest_mesh() -> Mesh {
+    let steps = 140usize;
+    let half_w = WORLD_W * 0.5 + 120.0;
+    let mut positions = Vec::with_capacity((steps + 1) * 2);
+    let mut colors = Vec::with_capacity((steps + 1) * 2);
+    let mut indices = Vec::with_capacity(steps * 6);
+
+    for i in 0..=steps {
+        let u = i as f32 / steps as f32;
+        let x = -half_w + u * half_w * 2.0;
+        let crown = ((x * 0.024 + 0.4).sin().abs()) * 42.0
+            + ((x * 0.071 - 1.1).cos().abs()) * 24.0
+            + 68.0;
+        let top_y = surface_y_at(x) + crown + (x * 0.0028 + 0.8).sin() * 34.0;
+        let bot_y = surface_y_at(x) - 10.0;
+
+        positions.push([x, top_y, 0.0]);
+        positions.push([x, bot_y, 0.0]);
+        colors.push([0.018, 0.042, 0.056, 1.0]);
+        colors.push([0.012, 0.026, 0.036, 1.0]);
+
+        if i < steps {
+            let base = (i * 2) as u32;
+            indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+        }
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn build_light_shafts_mesh() -> Mesh {
+    let mut positions = Vec::new();
+    let mut colors = Vec::new();
+    let mut indices = Vec::new();
+    let xs = [-840.0_f32, -410.0, -40.0, 320.0, 740.0];
+    for (i, &bx) in xs.iter().enumerate() {
+        let half_top = 42.0;
+        let half_bot = 115.0;
+        let top_y = 920.0;
+        let bot_y = surface_y_at(bx) - 12.0;
+        let slant = 120.0;
+        let base = (i * 4) as u32;
+
+        positions.extend_from_slice(&[
+            [bx - slant - half_top, top_y, 0.0],
+            [bx - slant + half_top, top_y, 0.0],
+            [bx - half_bot, bot_y, 0.0],
+            [bx + half_bot, bot_y, 0.0],
+        ]);
+        colors.extend_from_slice(&[
+            [1.0, 1.0, 1.0, 0.45],
+            [1.0, 1.0, 1.0, 0.45],
+            [1.0, 1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 0.0],
+        ]);
+        indices.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn build_hanging_rootlets_mesh() -> Mesh {
+    let count = 72usize;
+    let mut positions = Vec::with_capacity(count * 3);
+    let mut colors = Vec::with_capacity(count * 3);
+    let mut indices = Vec::with_capacity(count * 3);
+    let half_w = WORLD_W * 0.48;
+
+    for i in 0..count {
+        let h = hash_u32((i as u32 + 37).wrapping_mul(747_796_405));
+        let u = i as f32 / count as f32;
+        let x = -half_w + u * (half_w * 2.0) + ((h & 15) as f32 - 7.5) * 1.4;
+        let sy = surface_y_at(x) - 4.0;
+        let w = 2.0 + ((h >> 4) & 7) as f32 * 0.5;
+        let len = 12.0 + ((h >> 8) & 31) as f32 * 1.1;
+        let sway = (((h >> 16) & 15) as f32 - 7.5) * 0.9;
+
+        let base = (i * 3) as u32;
+        positions.extend_from_slice(&[
+            [x - w, sy, 0.0],
+            [x + w, sy, 0.0],
+            [x + sway, sy - len, 0.0],
+        ]);
+        colors.extend_from_slice(&[
+            [0.14, 0.095, 0.060, 0.92],
+            [0.14, 0.095, 0.060, 0.92],
+            [0.09, 0.060, 0.038, 0.15],
+        ]);
+        indices.extend_from_slice(&[base, base + 2, base + 1]);
     }
 
     let mut mesh = Mesh::new(
