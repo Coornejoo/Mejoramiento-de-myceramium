@@ -115,6 +115,8 @@ pub struct PrestigeState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveGame {
     pub version: u32,
+    #[serde(default = "default_seed")]
+    pub world_seed: u64,
     pub nodes: Vec<Option<NetworkNode>>,
     pub edges: Vec<NetworkEdge>,
     pub trees: Vec<TreeState>,
@@ -138,6 +140,10 @@ fn default_one() -> u32 {
     1
 }
 
+fn default_seed() -> u64 {
+    1
+}
+
 impl SaveGame {
     pub fn capture(
         network: &MycelialNetwork,
@@ -148,7 +154,8 @@ impl SaveGame {
         genetics: &GeneticsState,
     ) -> Self {
         Self {
-            version: 2,
+            version: 3,
+            world_seed: soil.seed,
             nodes: network.nodes.clone(),
             edges: network.edges.clone(),
             trees: network.trees.clone(),
@@ -221,6 +228,11 @@ pub fn apply_save_game(
     network.recent_pest_spawned = None;
     network.recent_digested_positions.clear();
 
+    if soil.seed != save.world_seed {
+        *soil = SoilGrid::generate_with_seed(save.world_seed);
+        soil.sprites_dirty = true;
+    }
+
     for (dep, rem) in soil.deposits.iter_mut().zip(save.deposit_remaining.into_iter()) {
         dep.remaining = rem.clamp(0.0, dep.initial);
         dep.last_rendered_ratio = dep.ratio();
@@ -238,6 +250,7 @@ pub fn apply_save_game(
 
 pub fn reset_new_game(
     commands: &mut Commands,
+    world_seed: u64,
     balance: &Balance,
     render_cache: &mut NetworkRenderCache,
     network: &mut MycelialNetwork,
@@ -248,7 +261,8 @@ pub fn reset_new_game(
     interaction: &mut InteractionState,
 ) {
     render_cache.clear_all(commands);
-    *soil = SoilGrid::generate();
+    *soil = SoilGrid::generate_with_seed(world_seed);
+    soil.sprites_dirty = true;
     *network = MycelialNetwork::new_starter(balance);
     if prestige.ancestral_essence > 0
         && let Some(Some(root)) = network.nodes.get_mut(network.root_idx)
@@ -289,7 +303,8 @@ mod tests {
         let serialized = toml::to_string_pretty(&save).expect("serialize SaveGame");
         let parsed: SaveGame = toml::from_str(&serialized).expect("deserialize SaveGame");
 
-        assert_eq!(parsed.version, 2);
+        assert_eq!(parsed.version, 3);
+        assert_eq!(parsed.world_seed, soil.seed);
         assert_eq!(parsed.nodes.len(), net.nodes.len());
         assert_eq!(parsed.edges.len(), net.edges.len());
         assert_eq!(parsed.prestige.ancestral_essence, 4);

@@ -13,7 +13,7 @@ use crate::soil::{
     PathBlockReason, PathCheck, SoilGrid, WORLD_H, WORLD_W, eval_cubic_bezier,
     organic_bezier_points, root_start_pos,
 };
-use crate::vfx::ParticleQueue;
+use crate::vfx::{FloatingTextQueue, ParticleQueue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BuildTool {
@@ -79,6 +79,7 @@ pub struct InteractionState {
     pub hovered_node: Option<usize>,
     pub hovered_edge: Option<usize>,
     pub pan_world_anchor: Option<Vec2>,
+    pub cam_glide_target: Option<Vec2>,
     pub zoom_target: f32,
     pub tool: BuildTool,
     pub speed_multiplier: f32,
@@ -92,6 +93,7 @@ impl Default for InteractionState {
             hovered_node: None,
             hovered_edge: None,
             pan_world_anchor: None,
+            cam_glide_target: None,
             zoom_target: 1.05,
             tool: BuildTool::Union,
             speed_multiplier: 1.0,
@@ -196,15 +198,20 @@ pub fn camera_controls_system(
             dir.x += 1.0;
         }
         if dir != Vec2::ZERO {
-            let speed = 560.0 * current_scale;
+            let boost = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+                2.0
+            } else {
+                1.0
+            };
+            let speed = 560.0 * current_scale * boost;
             let step = dir.normalize() * speed * time.delta_secs();
             cam_tf.translation.x += step.x;
             cam_tf.translation.y += step.y;
+            state.cam_glide_target = None;
         }
         if keys.just_pressed(KeyCode::Home) || keys.just_pressed(KeyCode::KeyC) {
             let r = root_start_pos();
-            cam_tf.translation.x = r.x + 40.0;
-            cam_tf.translation.y = r.y + 65.0;
+            state.cam_glide_target = Some(Vec2::new(r.x + 40.0, r.y + 65.0));
             state.zoom_target = 1.05;
         }
     }
@@ -217,6 +224,7 @@ pub fn camera_controls_system(
 
     if mouse_buttons.just_pressed(MouseButton::Middle) && !ui_wants_pointer {
         state.pan_world_anchor = cursor_world;
+        state.cam_glide_target = None;
     }
     if mouse_buttons.pressed(MouseButton::Middle) {
         if let (Some(anchor), Some(now)) = (state.pan_world_anchor, cursor_world) {
@@ -226,6 +234,19 @@ pub fn camera_controls_system(
         }
     } else {
         state.pan_world_anchor = None;
+    }
+
+    if let Some(target) = state.cam_glide_target {
+        let cur = Vec2::new(cam_tf.translation.x, cam_tf.translation.y);
+        let lerp_t = (time.delta_secs() * 8.5).clamp(0.0, 1.0);
+        let next = cur.lerp(target, lerp_t);
+        cam_tf.translation.x = next.x;
+        cam_tf.translation.y = next.y;
+        if next.distance(target) < 4.0 {
+            cam_tf.translation.x = target.x;
+            cam_tf.translation.y = target.y;
+            state.cam_glide_target = None;
+        }
     }
 
     cam_tf.translation.x = cam_tf.translation.x.clamp(-WORLD_W * 0.48, WORLD_W * 0.48);
@@ -245,6 +266,7 @@ pub fn network_input_system(
     mut toast: ResMut<BalanceToast>,
     audio: Res<AudioEngine>,
     mut particles: ResMut<ParticleQueue>,
+    mut float_texts: ResMut<FloatingTextQueue>,
     pause_menu: Res<crate::ui::PauseMenuState>,
 ) {
     if pause_menu.open {
@@ -300,6 +322,7 @@ pub fn network_input_system(
                 match network.calcify_edge(edge_idx, balance.organs.calcify_cost_m) {
                     Ok(()) => {
                         particles.spawn_burst(mid, LinearRgba::new(2.2, 0.7, 3.0, 1.0), 16, 85.0);
+                        float_texts.push(mid, "Calcificada!", [212, 140, 255]);
                         audio.play_sfx(SfxKind::EvolveOrgan);
                         toast.push(
                             format!("Hifa calcificada (-{:.0} M)", balance.organs.calcify_cost_m),
@@ -386,6 +409,11 @@ pub fn network_input_system(
                                     16,
                                     95.0,
                                 );
+                                float_texts.push(
+                                    n.pos + Vec2::Y * 14.0,
+                                    format!("+{}", state.tool.label()),
+                                    [245, 200, 95],
+                                );
                             }
                             audio.play_sfx(SfxKind::EvolveOrgan);
                             toast.push(format!("Nodo evolucionado a {}", state.tool.label()), false);
@@ -453,6 +481,7 @@ pub fn network_input_system(
                 .unwrap_or(cursor_world);
             if let Some(refund) = network.prune_edge(edge_idx, balance.economy.prune_refund_ratio) {
                 particles.spawn_burst(mid, LinearRgba::new(2.2, 0.9, 0.4, 1.0), 10, 65.0);
+                float_texts.push(mid, format!("+{refund:.1} N"), [105, 238, 205]);
                 audio.play_sfx(SfxKind::Prune);
                 toast.push(format!("Hifa podada (+{refund:.1} N, 80% reembolso)"), false);
             }

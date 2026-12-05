@@ -36,15 +36,15 @@ use crate::save::{
 };
 use crate::seasons::{SeasonState, setup_weather_system, update_weather_system};
 use crate::soil::{
-    SoilGrid, root_start_pos, setup_soil_system, sync_soil_texture_system,
-    update_deposit_sprites_system,
+    SoilGrid, root_start_pos, setup_soil_system, sync_soil_sprites_system,
+    sync_soil_texture_system, update_deposit_sprites_system,
 };
 use crate::ui::{
     DebugPanelState, PauseMenuState, UiActionQueue, toggle_debug_panel_system,
     ui_hud_and_debug_system,
 };
 use crate::vfx::{
-    ParticleAssets, ParticleQueue, draw_organ_and_deposit_overlays_system,
+    FloatingTextQueue, ParticleAssets, ParticleQueue, draw_organ_and_deposit_overlays_system,
     update_burst_particles_system,
 };
 use crate::world_surface::{setup_surface_world_system, update_surface_world_system};
@@ -72,6 +72,7 @@ fn main() {
         .init_resource::<InteractionState>()
         .init_resource::<ParticleQueue>()
         .init_resource::<ParticleAssets>()
+        .init_resource::<FloatingTextQueue>()
         .insert_resource(DebugPanelState {
             open: false,
             show_milestones: true,
@@ -121,6 +122,7 @@ fn main() {
                 evaluate_milestones_system,
                 audio_control_system,
                 sync_soil_texture_system,
+                sync_soil_sprites_system,
                 update_deposit_sprites_system,
                 sync_network_render_system,
                 update_surface_world_system,
@@ -150,14 +152,7 @@ fn handle_ui_actions_system(
     mut toast: ResMut<BalanceToast>,
     audio: Res<AudioEngine>,
     mut particles: ResMut<ParticleQueue>,
-    mut cam_q: Query<&mut Transform, With<Camera2d>>,
 ) {
-    if let Some(target_y) = actions.jump_to_y.take()
-        && let Ok(mut cam_tf) = cam_q.single_mut()
-    {
-        cam_tf.translation.y = target_y;
-    }
-
     if actions.save_requested {
         actions.save_requested = false;
         let save = SaveGame::capture(
@@ -215,8 +210,10 @@ fn handle_ui_actions_system(
         let ea = forest_succession_essence(q_inv, balance.prestige.q_base, healthy_trees, 1.5).max(1);
         prestige.ancestral_essence += ea;
         prestige.generation += 1;
+        let next_seed = soil.seed.wrapping_add(1).max(2);
         reset_new_game(
             &mut commands,
+            next_seed,
             &balance,
             &mut render_cache,
             &mut network,
@@ -226,16 +223,18 @@ fn handle_ui_actions_system(
             &prestige,
             &mut interaction,
         );
+        let root_p = root_start_pos();
+        interaction.cam_glide_target = Some(Vec2::new(root_p.x + 40.0, root_p.y + 65.0));
         audio.play_sfx(SfxKind::Milestone);
         particles.spawn_burst(
-            root_start_pos(),
+            root_p,
             LinearRgba::new(2.8, 1.9, 3.1, 1.0),
             28,
             160.0,
         );
         toast.push(
             format!(
-                "Sucesion Forestal: +{ea} ✦ Esencia (Gen {})",
+                "Sucesion Forestal: +{ea} ✦ Esencia (Gen {} · Semilla #{next_seed})",
                 prestige.generation
             ),
             false,
@@ -244,8 +243,10 @@ fn handle_ui_actions_system(
 
     if actions.new_game_requested {
         actions.new_game_requested = false;
+        let next_seed = soil.seed.wrapping_add(1).max(1);
         reset_new_game(
             &mut commands,
+            next_seed,
             &balance,
             &mut render_cache,
             &mut network,
@@ -255,7 +256,9 @@ fn handle_ui_actions_system(
             &prestige,
             &mut interaction,
         );
-        toast.push("Nueva partida iniciada", false);
+        let root_p = root_start_pos();
+        interaction.cam_glide_target = Some(Vec2::new(root_p.x + 40.0, root_p.y + 65.0));
+        toast.push(format!("Nueva partida iniciada (Semilla #{next_seed})"), false);
     }
 }
 
@@ -267,6 +270,7 @@ fn evaluate_milestones_system(
     mut toast: ResMut<BalanceToast>,
     audio: Res<AudioEngine>,
     mut particles: ResMut<ParticleQueue>,
+    mut float_texts: ResMut<FloatingTextQueue>,
 ) {
     if let Some(new_season) = season.just_changed.take() {
         audio.play_sfx(SfxKind::SeasonChange);
@@ -279,23 +283,27 @@ fn evaluate_milestones_system(
     if let Some(pest_pos) = network.recent_pest_spawned.take() {
         audio.play_sfx(SfxKind::PestAlert);
         particles.spawn_burst(pest_pos, LinearRgba::new(2.4, 0.5, 0.3, 1.0), 14, 80.0);
+        float_texts.push(pest_pos + Vec2::Y * 14.0, "Fuga!", [255, 118, 96]);
         toast.push("Fuga por sobrepresion: nematodo detectado", true);
     }
 
     for pos in network.recent_digested_positions.drain(..) {
         audio.play_sfx(SfxKind::BuildHypha);
         particles.spawn_burst(pos, LinearRgba::new(0.4, 2.6, 1.6, 1.0), 16, 90.0);
+        float_texts.push(pos + Vec2::Y * 14.0, "+18 N!", [96, 240, 188]);
     }
 
     let completed = milestones.evaluate(&network, &soil, &season);
     if let Some(last) = completed.last() {
+        let root_p = root_start_pos();
         audio.play_sfx(SfxKind::Milestone);
         particles.spawn_burst(
-            root_start_pos(),
+            root_p,
             LinearRgba::new(2.8, 2.2, 0.55, 1.0),
             22,
             135.0,
         );
+        float_texts.push(root_p + Vec2::Y * 26.0, "Hito!", [245, 205, 92]);
         toast.push(format!("Hito completado: {last}"), false);
     }
 }

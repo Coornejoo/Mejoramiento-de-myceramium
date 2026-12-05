@@ -119,9 +119,11 @@ pub struct PathCheck {
 
 #[derive(Resource)]
 pub struct SoilGrid {
+    pub seed: u64,
     pub cells: Vec<SoilCell>,
     pub deposits: Vec<Deposit>,
     pub texture_dirty: bool,
+    pub sprites_dirty: bool,
 }
 
 #[derive(Resource)]
@@ -135,6 +137,9 @@ pub struct DepositSprite {
     pub deposit_idx: usize,
     pub base_size: Vec2,
 }
+
+#[derive(Component)]
+pub struct RockBoulderSprite;
 
 /// Posiciones canonicas de la Raiz inicial y los 2 arboles en superficie.
 pub fn root_start_pos() -> Vec2 {
@@ -197,9 +202,25 @@ pub fn organic_bezier_points(a: Vec2, b: Vec2, seed: u32) -> [Vec2; 4] {
     [a, p1, p2, b]
 }
 
+#[inline]
+fn soil_seed_mix(seed: u64) -> u32 {
+    if seed == 1 {
+        0
+    } else {
+        hash_u32((seed as u32).wrapping_mul(0x9E37_79B9) ^ ((seed >> 32) as u32))
+    }
+}
+
 impl SoilGrid {
     pub fn generate() -> Self {
-        let deposits = vec![
+        Self::generate_with_seed(1)
+    }
+
+    pub fn generate_with_seed(seed: u64) -> Self {
+        let seed_mix = soil_seed_mix(seed);
+        let mother_pos = mother_tree_pos();
+
+        let mut deposits = vec![
             // Humus (accesibles al inicio)
             Deposit {
                 kind: DepositKind::Water,
@@ -294,9 +315,33 @@ impl SoilGrid {
             },
         ];
 
+        if seed != 1 {
+            for (i, dep) in deposits.iter_mut().enumerate() {
+                let h1 = hash_u32(seed_mix ^ (i as u32).wrapping_mul(7919));
+                let h2 = hash_u32(h1 ^ 0xA5A5_5A5A);
+                let ux = (h1 as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                let uy = (h2 as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                let (max_dx, max_dy) = if i < 2 {
+                    (45.0, 24.0)
+                } else {
+                    (115.0, 52.0)
+                };
+                let mut pos = Vec2::new(
+                    (dep.pos.x + ux * max_dx).clamp(-980.0, 980.0),
+                    (dep.pos.y + uy * max_dy).clamp(-680.0, 320.0),
+                );
+                let delta = pos - mother_pos;
+                let d_mom = delta.length();
+                if d_mom < 125.0 {
+                    let dir = if d_mom > 1e-3 { delta / d_mom } else { Vec2::X };
+                    pos = mother_pos + dir * 125.0;
+                }
+                dep.pos = pos;
+            }
+        }
+
         let root_pos = root_start_pos();
         let trees = tree_positions();
-        let mother_pos = mother_tree_pos();
 
         let mut cells = Vec::with_capacity(GRID_W * GRID_H);
         for gy in 0..GRID_H {
@@ -318,8 +363,8 @@ impl SoilGrid {
                 }
 
                 // Fronteras onduladas de estratos mediante ruido determinista
-                let boundary_wave_1 = fbm_2d(pos.x * 0.0035, 1.7, 101) * 70.0;
-                let boundary_wave_2 = fbm_2d(pos.x * 0.0032, 8.3, 202) * 90.0;
+                let boundary_wave_1 = fbm_2d(pos.x * 0.0035, 1.7, 101u32.wrapping_add(seed_mix)) * 70.0;
+                let boundary_wave_2 = fbm_2d(pos.x * 0.0032, 8.3, 202u32.wrapping_add(seed_mix)) * 90.0;
                 let clay_start = 340.0 + boundary_wave_1;
                 let lime_start = 840.0 + boundary_wave_2;
 
@@ -331,8 +376,8 @@ impl SoilGrid {
                     Stratum::Caliza
                 };
 
-                let moisture_noise = fbm_2d(pos.x * 0.005, pos.y * 0.005, 303);
-                let ph_noise = fbm_2d(pos.x * 0.004, pos.y * 0.004, 404);
+                let moisture_noise = fbm_2d(pos.x * 0.005, pos.y * 0.005, 303u32.wrapping_add(seed_mix));
+                let ph_noise = fbm_2d(pos.x * 0.004, pos.y * 0.004, 404u32.wrapping_add(seed_mix));
                 let base_ph = match stratum {
                     Stratum::Humus => 5.9,
                     Stratum::Arcilla => 6.6,
@@ -341,7 +386,7 @@ impl SoilGrid {
                 };
 
                 // Generacion determinista de rocas obstaculo (mas densas en Arcilla y Caliza)
-                let rock_noise = fbm_2d(pos.x * 0.011, pos.y * 0.014, 505);
+                let rock_noise = fbm_2d(pos.x * 0.011, pos.y * 0.014, 505u32.wrapping_add(seed_mix));
                 let rock_threshold = match stratum {
                     Stratum::Air => 9.9,
                     Stratum::Humus => 0.77,
@@ -372,14 +417,20 @@ impl SoilGrid {
                     is_rock = false;
                 }
                 // Santuario del Arbol Madre: camara limpia en centro, barrera parcial de roca
-                // y una fisura natural por el flanco derecho para rodear sin Litofaga
+                // y una fisura natural alternando flanco segun la semilla
                 let d_mother = pos.distance(mother_pos);
                 if d_mother < 68.0 {
                     is_rock = false;
                 } else if d_mother >= 74.0 && d_mother <= 132.0 {
-                    let in_right_fissure =
-                        pos.x > mother_pos.x + 52.0 && (pos.y - (mother_pos.y + 30.0)).abs() < 42.0;
-                    if in_right_fissure {
+                    let right_side = seed % 2 == 1;
+                    let on_fissure_side = if right_side {
+                        pos.x > mother_pos.x + 52.0
+                    } else {
+                        pos.x < mother_pos.x - 52.0
+                    };
+                    let in_fissure =
+                        on_fissure_side && (pos.y - (mother_pos.y + 30.0)).abs() < 42.0;
+                    if in_fissure {
                         is_rock = false;
                     } else if pos.y > mother_pos.y - 45.0 {
                         is_rock = true;
@@ -404,9 +455,11 @@ impl SoilGrid {
         }
 
         Self {
+            seed,
             cells,
             deposits,
             texture_dirty: true,
+            sprites_dirty: false,
         }
     }
 
@@ -590,6 +643,7 @@ impl SoilGrid {
     /// Renderiza el mapa de suelo en una textura `Rgba8Unorm` (4x submuestreo = 600x448)
     /// con paleta oscura terrosa/pizarra, rocas organicas suaves y depositos luminiscentes.
     pub fn render_rgba8_data(&self) -> (u32, u32, Vec<u8>) {
+        let seed_mix = soil_seed_mix(self.seed);
         let scale = 4usize;
         let tex_w = GRID_W * scale;
         let tex_h = GRID_H * scale;
@@ -631,13 +685,17 @@ impl SoilGrid {
                 let cell = &self.cells[gy * GRID_W + gx];
 
                 // Textura granular sutil determinista
-                let grain = hash2_f32(px as i32, py as i32, 919) - 0.5;
-                let band = ((world_y * 0.045 + fbm_2d(world_x * 0.008, world_y * 0.008, 707) * 2.4).sin()) * 0.5 + 0.5;
+                let grain = hash2_f32(px as i32, py as i32, 919u32.wrapping_add(seed_mix)) - 0.5;
+                let band = ((world_y * 0.045
+                    + fbm_2d(world_x * 0.008, world_y * 0.008, 707u32.wrapping_add(seed_mix)) * 2.4)
+                    .sin())
+                    * 0.5
+                    + 0.5;
 
                 // Transicion organica entre estratos segun profundidad real del subpixel
                 let depth_px = surf - world_y;
-                let clay_start = 340.0 + fbm_2d(world_x * 0.0035, 1.7, 101) * 70.0;
-                let lime_start = 840.0 + fbm_2d(world_x * 0.0032, 8.3, 202) * 90.0;
+                let clay_start = 340.0 + fbm_2d(world_x * 0.0035, 1.7, 101u32.wrapping_add(seed_mix)) * 70.0;
+                let lime_start = 840.0 + fbm_2d(world_x * 0.0032, 8.3, 202u32.wrapping_add(seed_mix)) * 90.0;
                 let t_clay = ((depth_px - (clay_start - 26.0)) / 52.0).clamp(0.0, 1.0);
                 let t_lime = ((depth_px - (lime_start - 30.0)) / 60.0).clamp(0.0, 1.0);
 
@@ -663,7 +721,7 @@ impl SoilGrid {
 
                 // Rocas obstaculo con contorno suavizado + relieve geologico
                 let rock_field = sample_rock_smooth(f_gx, f_gy)
-                    + (fbm_2d(world_x * 0.035, world_y * 0.035, 811) - 0.5) * 0.28;
+                    + (fbm_2d(world_x * 0.035, world_y * 0.035, 811u32.wrapping_add(seed_mix)) - 0.5) * 0.28;
                 if rock_field > 0.48 {
                     let edge_blend = ((rock_field - 0.48) / 0.16).clamp(0.0, 1.0);
                     let rock_above = sample_rock_smooth(f_gx, f_gy - 0.45);
@@ -778,6 +836,10 @@ pub fn setup_soil_system(
         Transform::from_xyz(0.0, 0.0, -5.0),
     ));
 
+    spawn_soil_overlays(&mut commands, &soil, &sprites);
+}
+
+fn spawn_soil_overlays(commands: &mut Commands, soil: &SoilGrid, sprites: &GameSprites) {
     // Sprites HD de depositos finitos (Agua, Nitrogeno y Minerales)
     for (idx, dep) in soil.deposits.iter().enumerate() {
         let (img, base_size) = match dep.kind {
@@ -830,7 +892,11 @@ pub fn setup_soil_system(
                 continue;
             }
 
-            let h = hash_u32((gx as u32).wrapping_mul(374_761_393) ^ (gy as u32).wrapping_mul(668_265_263));
+            let h = hash_u32(
+                (gx as u32).wrapping_mul(374_761_393)
+                    ^ (gy as u32).wrapping_mul(668_265_263)
+                    ^ soil_seed_mix(soil.seed),
+            );
             let pos = SoilGrid::cell_center(gx, gy);
             let flip_x = (h & 1) == 1;
             let scale = 0.78 + ((h >> 8) & 255) as f32 / 255.0 * 0.48;
@@ -843,6 +909,7 @@ pub fn setup_soil_system(
             };
 
             commands.spawn((
+                RockBoulderSprite,
                 Sprite {
                     image: img,
                     color: Color::srgba(0.68, 0.74, 0.84, 0.90),
@@ -854,6 +921,26 @@ pub fn setup_soil_system(
             ));
         }
     }
+}
+
+pub fn sync_soil_sprites_system(
+    mut commands: Commands,
+    mut soil: ResMut<SoilGrid>,
+    sprites: Res<GameSprites>,
+    old_deposits: Query<Entity, With<DepositSprite>>,
+    old_rocks: Query<Entity, With<RockBoulderSprite>>,
+) {
+    if !soil.sprites_dirty {
+        return;
+    }
+    for entity in &old_deposits {
+        commands.entity(entity).despawn();
+    }
+    for entity in &old_rocks {
+        commands.entity(entity).despawn();
+    }
+    spawn_soil_overlays(&mut commands, &soil, &sprites);
+    soil.sprites_dirty = false;
 }
 
 pub fn update_deposit_sprites_system(
@@ -961,4 +1048,56 @@ pub fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     }
     let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
     p.distance(a + ab * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seeded_soil_determinism_and_variety() {
+        let s1 = SoilGrid::generate_with_seed(1);
+        let s7_a = SoilGrid::generate_with_seed(7);
+        let s7_b = SoilGrid::generate_with_seed(7);
+
+        assert_eq!(s7_a.deposits.len(), s7_b.deposits.len());
+        for (a, b) in s7_a.deposits.iter().zip(s7_b.deposits.iter()) {
+            assert_eq!(a.pos, b.pos);
+        }
+        assert!(
+            s7_a.deposits
+                .iter()
+                .zip(s1.deposits.iter())
+                .any(|(a, b)| a.pos.distance(b.pos) > 5.0),
+            "Seed 7 must move deposit positions relative to seed 1"
+        );
+        let rocks_1 = s1.cells.iter().filter(|c| c.is_rock).count();
+        let rocks_7 = s7_a.cells.iter().filter(|c| c.is_rock).count();
+        assert_ne!(rocks_1, rocks_7, "Rock layouts should vary across seeds");
+    }
+
+    #[test]
+    fn test_seeded_soil_safe_corridors() {
+        for seed in 1..=5 {
+            let soil = SoilGrid::generate_with_seed(seed);
+            let root = root_start_pos();
+            let trees = tree_positions();
+            let mid = (root + trees[0]) * 0.5;
+            let mother = mother_tree_pos();
+
+            for pos in [root, trees[0], trees[1], mid, mother] {
+                assert!(
+                    !soil.cell_at(pos).expect("cell in bounds").is_rock,
+                    "Landmark {:?} blocked by rock on seed {seed}",
+                    pos
+                );
+            }
+            for dep in &soil.deposits {
+                assert!(
+                    !soil.cell_at(dep.pos).expect("deposit in bounds").is_rock,
+                    "Deposit blocked by rock on seed {seed}"
+                );
+            }
+        }
+    }
 }

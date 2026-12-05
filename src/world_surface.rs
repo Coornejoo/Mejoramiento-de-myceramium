@@ -8,7 +8,24 @@ use bevy::{
 
 use crate::network::MycelialNetwork;
 use crate::render::GameSprites;
+use crate::seasons::{Season, SeasonState};
 use crate::soil::{WORLD_H, WORLD_W, hash_u32, surface_y_at, tree_positions};
+
+#[derive(Component, Clone, Copy)]
+pub enum SeasonalTintLayer {
+    Sky,
+    Hills,
+    Moss,
+}
+
+#[derive(Default)]
+pub struct SeasonalAtmosphere {
+    pub sky: Vec3,
+    pub hills: Vec3,
+    pub moss: Vec3,
+    pub canopy: Vec3,
+    pub initialized: bool,
+}
 
 #[derive(Component)]
 pub struct OakTreeVisual {
@@ -69,24 +86,30 @@ pub fn setup_surface_world_system(
     );
     sky_mesh.insert_indices(Indices::U32(vec![0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5]));
 
-    let white_mat = materials.add(ColorMaterial::from_color(Color::WHITE));
+    let sky_mat = materials.add(ColorMaterial::from_color(Color::WHITE));
+    let hills_mat = materials.add(ColorMaterial::from_color(Color::WHITE));
+    let moss_mat = materials.add(ColorMaterial::from_color(Color::WHITE));
+
     commands.spawn((
+        SeasonalTintLayer::Sky,
         Mesh2d(meshes.add(sky_mesh)),
-        MeshMaterial2d(white_mat.clone()),
+        MeshMaterial2d(sky_mat),
         Transform::from_xyz(0.0, 0.0, -10.0),
     ));
 
     // 2. Silueta de colinas boscosas detras del horizonte
     commands.spawn((
+        SeasonalTintLayer::Hills,
         Mesh2d(meshes.add(build_hills_mesh())),
-        MeshMaterial2d(white_mat.clone()),
+        MeshMaterial2d(hills_mat),
         Transform::from_xyz(0.0, 0.0, -8.5),
     ));
 
     // 3. Franja de musgo/cesped siguiendo surface_y_at(x)
     commands.spawn((
+        SeasonalTintLayer::Moss,
         Mesh2d(meshes.add(build_surface_moss_mesh())),
-        MeshMaterial2d(white_mat.clone()),
+        MeshMaterial2d(moss_mat),
         Transform::from_xyz(0.0, 0.0, -3.5),
     ));
 
@@ -211,12 +234,81 @@ pub fn setup_surface_world_system(
 
 pub fn update_surface_world_system(
     time: Res<Time>,
+    season: Res<SeasonState>,
     network: Res<MycelialNetwork>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    mut atm: Local<SeasonalAtmosphere>,
+    layer_q: Query<(&SeasonalTintLayer, &MeshMaterial2d<ColorMaterial>)>,
+    spore_mat_q: Query<&MeshMaterial2d<ColorMaterial>, (With<AmbientSpore>, Without<SeasonalTintLayer>)>,
     mut oak_q: Query<(&OakTreeVisual, &mut Transform, &mut Sprite), Without<WillowTreeVisual>>,
     mut willow_q: Query<(&WillowTreeVisual, &mut Transform, &mut Sprite), Without<OakTreeVisual>>,
     mut spore_q: Query<(&AmbientSpore, &mut Transform), (Without<OakTreeVisual>, Without<WillowTreeVisual>)>,
 ) {
     let t = time.elapsed_secs();
+
+    let (tgt_sky, tgt_hills, tgt_moss, tgt_canopy) = match season.current {
+        Season::Spring => (
+            Vec3::new(1.00, 1.06, 1.10),
+            Vec3::new(0.95, 1.10, 1.05),
+            Vec3::new(0.96, 1.20, 0.96),
+            Vec3::new(0.98, 1.05, 0.98),
+        ),
+        Season::Summer => (
+            Vec3::new(1.42, 1.18, 0.92),
+            Vec3::new(1.24, 1.14, 0.86),
+            Vec3::new(1.24, 1.30, 0.80),
+            Vec3::new(1.12, 1.10, 0.86),
+        ),
+        Season::Autumn => (
+            Vec3::new(1.68, 0.96, 0.76),
+            Vec3::new(1.45, 0.86, 0.70),
+            Vec3::new(1.88, 0.86, 0.46),
+            Vec3::new(1.36, 0.82, 0.54),
+        ),
+        Season::Winter => (
+            Vec3::new(1.18, 1.36, 1.62),
+            Vec3::new(1.08, 1.24, 1.48),
+            Vec3::new(1.75, 1.88, 2.12),
+            Vec3::new(0.86, 0.95, 1.18),
+        ),
+    };
+
+    if !atm.initialized {
+        atm.sky = tgt_sky;
+        atm.hills = tgt_hills;
+        atm.moss = tgt_moss;
+        atm.canopy = tgt_canopy;
+        atm.initialized = true;
+    } else {
+        let s = (time.delta_secs() * 1.4).clamp(0.0, 1.0);
+        atm.sky = atm.sky.lerp(tgt_sky, s);
+        atm.hills = atm.hills.lerp(tgt_hills, s);
+        atm.moss = atm.moss.lerp(tgt_moss, s);
+        atm.canopy = atm.canopy.lerp(tgt_canopy, s);
+    }
+
+    for (layer, mat_handle) in &layer_q {
+        let c = match layer {
+            SeasonalTintLayer::Sky => atm.sky,
+            SeasonalTintLayer::Hills => atm.hills,
+            SeasonalTintLayer::Moss => atm.moss,
+        };
+        if let Some(mut mat) = materials.get_mut(&mat_handle.0) {
+            mat.color = Color::LinearRgba(LinearRgba::new(c.x, c.y, c.z, 1.0));
+        }
+    }
+
+    if let Some(mat_handle) = spore_mat_q.iter().next()
+        && let Some(mut mat) = materials.get_mut(&mat_handle.0)
+    {
+        let c = match season.current {
+            Season::Spring => LinearRgba::new(1.15, 1.95, 1.35, 0.72),
+            Season::Summer => LinearRgba::new(1.65, 1.75, 0.75, 0.78),
+            Season::Autumn => LinearRgba::new(1.85, 1.05, 0.55, 0.72),
+            Season::Winter => LinearRgba::new(1.20, 1.75, 2.25, 0.65),
+        };
+        mat.color = Color::LinearRgba(c);
+    }
 
     for (oak, mut tf, mut sprite) in &mut oak_q {
         let health = network
@@ -231,7 +323,12 @@ pub fn update_surface_world_system(
         tf.scale = Vec3::splat(growth_scale);
 
         let lum = 0.78 + 0.34 * health;
-        sprite.color = Color::LinearRgba(LinearRgba::new(lum, lum * 1.05, lum * 0.96, 1.0));
+        sprite.color = Color::LinearRgba(LinearRgba::new(
+            lum * atm.canopy.x,
+            lum * 1.05 * atm.canopy.y,
+            lum * 0.96 * atm.canopy.z,
+            1.0,
+        ));
     }
 
     for (wil, mut tf, mut sprite) in &mut willow_q {
@@ -249,7 +346,12 @@ pub fn update_surface_world_system(
         let bloom_t = ((health - 0.10) / 0.72).clamp(0.0, 1.0);
         if wil.is_bloom {
             let glow = 0.90 + 0.22 * bloom_t;
-            sprite.color = Color::LinearRgba(LinearRgba::new(glow, glow * 1.06, glow * 0.98, bloom_t));
+            sprite.color = Color::LinearRgba(LinearRgba::new(
+                glow * atm.canopy.x,
+                glow * 1.06 * atm.canopy.y,
+                glow * 0.98 * atm.canopy.z,
+                bloom_t,
+            ));
         } else {
             sprite.color = Color::srgba(0.90, 0.90, 0.92, (1.0 - bloom_t * 0.92).clamp(0.0, 1.0));
         }

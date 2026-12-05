@@ -8,11 +8,14 @@ use crate::audio::AudioEngine;
 use crate::balance::{BALANCE_PATH, Balance, BalanceToast};
 use crate::genetics::{GeneticsState, Locus1, Locus2, Locus3};
 use crate::input::{BuildTool, InteractionState, block_reason_label};
-use crate::network::{MycelialNetwork, NodeKind, forest_succession_essence};
+use crate::network::{MycelialNetwork, NodeKind, ResourceKind, forest_succession_essence};
 use crate::render::GameSprites;
 use crate::save::{DEFAULT_SAVE_PATH, MilestonesState, PrestigeState};
 use crate::seasons::{Season, SeasonState};
-use crate::soil::{DepositKind, SoilGrid, WORLD_H, WORLD_W};
+use crate::soil::{
+    DepositKind, SoilGrid, WORLD_H, WORLD_W, mother_tree_pos, root_start_pos, tree_positions,
+};
+use crate::vfx::FloatingTextQueue;
 
 const BIO_TEAL: egui::Color32 = egui::Color32::from_rgb(72, 224, 186);
 const BIO_AMBER: egui::Color32 = egui::Color32::from_rgb(245, 194, 86);
@@ -50,7 +53,6 @@ pub struct UiActionQueue {
     pub load_requested: bool,
     pub new_game_requested: bool,
     pub succession_requested: bool,
-    pub jump_to_y: Option<f32>,
 }
 
 pub struct UiSpriteIcons {
@@ -75,7 +77,18 @@ pub struct UiGameSnapshot<'w, 's> {
     season: Res<'w, SeasonState>,
     milestones: Res<'w, MilestonesState>,
     prestige: Res<'w, PrestigeState>,
-    cam_q: Query<'w, 's, (&'static Transform, &'static Projection), With<Camera2d>>,
+    float_texts: Res<'w, FloatingTextQueue>,
+    cam_q: Query<
+        'w,
+        's,
+        (
+            &'static Camera,
+            &'static GlobalTransform,
+            &'static Transform,
+            &'static Projection,
+        ),
+        With<Camera2d>,
+    >,
 }
 
 #[derive(SystemParam)]
@@ -93,9 +106,13 @@ pub struct UiMutableState<'w> {
 pub fn toggle_debug_panel_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut panel: ResMut<DebugPanelState>,
+    mut actions: ResMut<UiActionQueue>,
 ) {
     if keys.just_pressed(KeyCode::F12) {
         panel.open = !panel.open;
+    }
+    if keys.just_pressed(KeyCode::F5) {
+        actions.save_requested = true;
     }
 }
 
@@ -157,6 +174,43 @@ pub fn ui_hud_and_debug_system(
     let genetics = &mut state.genetics;
 
     let tel = &network.telemetry;
+
+    // 0. Popups flotantes en coordenadas de mundo (sin bloquear puntero)
+    if let Ok((camera, cam_gtf, _, _)) = cam_q.single()
+        && !snap.float_texts.items.is_empty()
+    {
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("world_popups"),
+        ));
+        for item in &snap.float_texts.items {
+            if let Ok(vp) = camera.world_to_viewport(cam_gtf, item.world_pos.extend(0.0)) {
+                let u = (item.age / item.lifetime.max(0.1)).clamp(0.0, 1.0);
+                let alpha = ((1.0 - u * u) * 255.0).clamp(0.0, 255.0) as u8;
+                let pos = egui::pos2(vp.x, vp.y);
+                let font = egui::FontId::proportional(13.0);
+                painter.text(
+                    pos + egui::vec2(1.0, 1.0),
+                    egui::Align2::CENTER_CENTER,
+                    &item.text,
+                    font.clone(),
+                    egui::Color32::from_rgba_unmultiplied(6, 10, 14, alpha),
+                );
+                painter.text(
+                    pos,
+                    egui::Align2::CENTER_CENTER,
+                    &item.text,
+                    font,
+                    egui::Color32::from_rgba_unmultiplied(
+                        item.color[0],
+                        item.color[1],
+                        item.color[2],
+                        alpha,
+                    ),
+                );
+            }
+        }
+    }
 
     // 1. TOP-LEFT: Capsula flotante de recursos con iconos HD
     egui::Area::new(egui::Id::new("hud_resources_pill"))
@@ -362,7 +416,7 @@ pub fn ui_hud_and_debug_system(
         });
 
     // 4. IZQUIERDA: Minimapa Geologico Interactivo
-    draw_geological_minimap(ctx, cam_q, soil, network, actions);
+    draw_geological_minimap(ctx, cam_q, soil, network, interaction);
 
     // 5. DERECHA: Tarjeta de Ecosistema y Objetivos
     if panel.show_milestones {
@@ -371,11 +425,45 @@ pub fn ui_hud_and_debug_system(
             icons,
             panel,
             actions,
+            interaction,
             network,
             season,
             milestones,
             balance,
         );
+    }
+
+    // Banner celebratorio al despertar el Arbol Madre (100%)
+    if network.mother_awakening >= 100.0 {
+        egui::Area::new(egui::Id::new("mother_awakened_banner"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 68.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(36, 24, 52, 236))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(14, 6))
+                    .stroke(egui::Stroke::new(1.4, BIO_AMBER))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.image(egui::load::SizedTexture::new(
+                                icons.mother,
+                                egui::vec2(20.0, 20.0),
+                            ));
+                            ui.label(
+                                egui::RichText::new("Arbol Madre Despierto · Sucesion Forestal Lista")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(BIO_AMBER),
+                            );
+                            if ui.small_button("Ver").clicked() {
+                                interaction.cam_glide_target = Some(mother_tree_pos());
+                            }
+                            if ui.small_button("Sucesion").clicked() {
+                                actions.succession_requested = true;
+                            }
+                        });
+                    });
+            });
     }
 
     // 6. ABAJO-CENTRO: Dock Flotante de 6 Herramientas con Sprites HD
@@ -426,7 +514,7 @@ pub fn ui_hud_and_debug_system(
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(format!(
-                            "Arrastrar: Trazar · Clic der.: Podar · Alt: Reservas · C: Centrar · Hifas: {}",
+                            "Arrastrar: Trazar · Shift: Camara · Podar: Clic der. · F5: Guardar · Hifas: {}",
                             tel.active_edges
                         ))
                         .size(10.5)
@@ -457,6 +545,8 @@ pub fn ui_hud_and_debug_system(
             actions,
             audio,
             panel,
+            soil,
+            prestige,
         );
     }
 
@@ -465,14 +555,17 @@ pub fn ui_hud_and_debug_system(
 
 fn draw_geological_minimap(
     ctx: &egui::Context,
-    cam_q: &Query<(&Transform, &Projection), With<Camera2d>>,
+    cam_q: &Query<
+        (&Camera, &GlobalTransform, &Transform, &Projection),
+        With<Camera2d>,
+    >,
     soil: &SoilGrid,
     network: &MycelialNetwork,
-    actions: &mut UiActionQueue,
+    interaction: &mut InteractionState,
 ) {
     let (cam_y, view_half_h) = cam_q
         .single()
-        .map(|(tf, proj)| {
+        .map(|(_, _, tf, proj)| {
             let scale = match proj {
                 Projection::Orthographic(o) => o.scale,
                 _ => 1.0,
@@ -640,9 +733,11 @@ fn draw_geological_minimap(
                     if (resp.clicked() || resp.dragged())
                         && let Some(pos) = resp.interact_pointer_pos()
                     {
-                        let u = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                        let target_y = world_top - u * WORLD_H;
-                        actions.jump_to_y = Some(target_y.clamp(world_bot + 120.0, world_top - 120.0));
+                        let ux = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                        let uy = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                        let target_x = (-WORLD_W * 0.5 + ux * WORLD_W).clamp(-WORLD_W * 0.42, WORLD_W * 0.42);
+                        let target_y = (world_top - uy * WORLD_H).clamp(world_bot + 120.0, world_top - 120.0);
+                        interaction.cam_glide_target = Some(Vec2::new(target_x, target_y));
                     }
 
                     ui.add_space(4.0);
@@ -671,6 +766,7 @@ fn draw_milestones_card(
     icons: &UiSpriteIcons,
     panel: &mut DebugPanelState,
     actions: &mut UiActionQueue,
+    interaction: &mut InteractionState,
     network: &MycelialNetwork,
     season: &SeasonState,
     milestones: &MilestonesState,
@@ -696,8 +792,9 @@ fn draw_milestones_card(
                 });
                 ui.add_space(4.0);
 
-                // Barras de vitalidad arborea
-                for tree in &network.trees {
+                // Barras de vitalidad arborea (clic para enfocar)
+                let tree_coords = tree_positions();
+                for (t_idx, tree) in network.trees.iter().enumerate() {
                     let frac = tree.canopy_health.clamp(0.0, 1.0);
                     let col = if frac >= 0.55 {
                         egui::Color32::from_rgb(98, 224, 134)
@@ -706,71 +803,105 @@ fn draw_milestones_card(
                     } else {
                         egui::Color32::from_rgb(162, 152, 144)
                     };
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&tree.name).size(11.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:.0}% (+{:.1} C/s)",
-                                    frac * 100.0,
-                                    tree.last_c_output
-                                ))
-                                .size(10.5)
-                                .color(col),
-                            );
-                        });
-                    });
-                    paint_thin_progress(ui, frac, 228.0, 5.0, col);
+                    let resp = ui
+                        .vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&tree.name).size(11.0));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.0}% (+{:.1} C/s)",
+                                            frac * 100.0,
+                                            tree.last_c_output
+                                        ))
+                                        .size(10.5)
+                                        .color(col),
+                                    );
+                                });
+                            });
+                            paint_thin_progress(ui, frac, 228.0, 5.0, col);
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Clic para enfocar camara");
+                    if resp.clicked() && let Some(&pos) = tree_coords.get(t_idx) {
+                        interaction.cam_glide_target = Some(pos);
+                    }
                     ui.add_space(3.0);
                 }
 
-                // Barra de despertar del Arbol Madre
+                // Barra de despertar del Arbol Madre (clic para enfocar)
                 let mother_frac = (network.mother_awakening / 100.0).clamp(0.0, 1.0);
                 let mother_col = egui::Color32::from_rgb(212, 136, 255);
-                ui.horizontal(|ui| {
-                    ui.image(egui::load::SizedTexture::new(
-                        icons.mother,
-                        egui::vec2(14.0, 14.0),
-                    ));
-                    ui.label(egui::RichText::new("Arbol Madre").size(11.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:.0}%", network.mother_awakening))
-                                .size(10.5)
-                                .color(mother_col),
-                        );
-                    });
-                });
-                paint_thin_progress(ui, mother_frac, 228.0, 5.0, mother_col);
+                let mother_resp = ui
+                    .vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.image(egui::load::SizedTexture::new(
+                                icons.mother,
+                                egui::vec2(14.0, 14.0),
+                            ));
+                            ui.label(egui::RichText::new("Arbol Madre").size(11.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{:.0}%", network.mother_awakening))
+                                        .size(10.5)
+                                        .color(mother_col),
+                                );
+                            });
+                        });
+                        paint_thin_progress(ui, mother_frac, 228.0, 5.0, mother_col);
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Clic para enfocar Arbol Madre en Caliza");
+                if mother_resp.clicked() {
+                    interaction.cam_glide_target = Some(mother_tree_pos());
+                }
 
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(2.0);
 
-                for (title, done) in milestones.items() {
-                    ui.horizontal(|ui| {
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
-                        if done {
-                            ui.painter().circle_filled(
-                                r.center(),
-                                4.0,
-                                egui::Color32::from_rgb(98, 228, 145),
-                            );
-                        } else {
-                            ui.painter().circle_stroke(
-                                r.center(),
-                                4.0,
-                                egui::Stroke::new(1.2, egui::Color32::from_rgb(112, 128, 138)),
-                            );
-                        }
-                        let col = if done {
-                            egui::Color32::from_rgb(156, 236, 180)
-                        } else {
-                            egui::Color32::from_rgb(186, 198, 206)
-                        };
-                        ui.label(egui::RichText::new(title).size(11.0).color(col));
-                    });
+                let milestone_targets = [
+                    root_start_pos(),
+                    tree_coords[1],
+                    root_start_pos(),
+                    Vec2::new(0.0, -450.0),
+                    mother_tree_pos(),
+                ];
+                for (m_idx, (title, done)) in milestones.items().into_iter().enumerate() {
+                    let m_resp = ui
+                        .horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
+                            if done {
+                                ui.painter().circle_filled(
+                                    r.center(),
+                                    4.0,
+                                    egui::Color32::from_rgb(98, 228, 145),
+                                );
+                            } else {
+                                ui.painter().circle_stroke(
+                                    r.center(),
+                                    4.0,
+                                    egui::Stroke::new(1.2, egui::Color32::from_rgb(112, 128, 138)),
+                                );
+                            }
+                            let col = if done {
+                                egui::Color32::from_rgb(156, 236, 180)
+                            } else {
+                                egui::Color32::from_rgb(186, 198, 206)
+                            };
+                            ui.label(egui::RichText::new(title).size(11.0).color(col));
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if m_resp.clicked() {
+                        interaction.cam_glide_target = Some(milestone_targets[m_idx]);
+                    }
                 }
 
                 if network.mother_awakening >= 100.0 {
@@ -1138,6 +1269,8 @@ fn draw_pause_menu_modal(
     actions: &mut UiActionQueue,
     audio: &mut AudioEngine,
     panel: &mut DebugPanelState,
+    soil: &SoilGrid,
+    prestige: &PrestigeState,
 ) {
     // Velo oscuro sobre el mundo
     egui::Area::new(egui::Id::new("pause_backdrop"))
@@ -1175,9 +1308,12 @@ fn draw_pause_menu_modal(
                         .color(egui::Color32::from_rgb(225, 240, 232)),
                 );
                 ui.label(
-                    egui::RichText::new("Simulacion en Pausa")
-                        .size(11.5)
-                        .color(BIO_TEAL),
+                    egui::RichText::new(format!(
+                        "Semilla #{} · Generacion {} · Pausa",
+                        soil.seed, prestige.generation
+                    ))
+                    .size(11.5)
+                    .color(BIO_TEAL),
                 );
             });
             ui.add_space(10.0);
@@ -1201,8 +1337,14 @@ fn draw_pause_menu_modal(
                     actions.save_requested = true;
                     pause_menu.open = false;
                 }
+                let has_save = std::path::Path::new(DEFAULT_SAVE_PATH).exists();
                 if ui
-                    .add_sized([260.0, 28.0], egui::Button::new("Cargar Partida").corner_radius(7.0))
+                    .add_enabled(
+                        has_save,
+                        egui::Button::new("Cargar Partida")
+                            .min_size(egui::vec2(260.0, 28.0))
+                            .corner_radius(7.0),
+                    )
                     .clicked()
                 {
                     actions.load_requested = true;
@@ -1528,6 +1670,88 @@ fn draw_world_tooltips(
                         egui::RichText::new(soil_info)
                             .size(10.5)
                             .color(egui::Color32::from_rgb(148, 166, 178)),
+                    );
+                });
+            });
+    } else if let Some(edge_idx) = interaction.hovered_edge
+        && let Some(edge) = network.edges.get(edge_idx)
+        && let Some(pointer) = ctx.pointer_latest_pos()
+    {
+        egui::Area::new(egui::Id::new("edge_inspect_tooltip"))
+            .fixed_pos(pointer + egui::vec2(18.0, 14.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                capsule_frame(8.0).show(ui, |ui| {
+                    ui.set_max_width(240.0);
+                    let (title, title_col) = if edge.is_calcified {
+                        ("Hifa Calcificada", egui::Color32::from_rgb(208, 134, 255))
+                    } else if edge.hibernated {
+                        ("Hifa Hibernada", egui::Color32::from_rgb(160, 168, 178))
+                    } else {
+                        ("Hifa Activa", BIO_TEAL)
+                    };
+                    ui.label(egui::RichText::new(title).strong().size(12.5).color(title_col));
+
+                    let dom_lbl = match edge.dominant {
+                        ResourceKind::Water => "Agua (W)",
+                        ResourceKind::Nitrogen => "Nitrogeno (N)",
+                        ResourceKind::Glucose => "Glucosa (C)",
+                        ResourceKind::Minerals => "Minerales (M)",
+                    };
+                    let upkeep = balance.metabolism.kleiber_k_m
+                        * edge.length
+                        * edge.diameter.powf(0.75)
+                        * genetics.kleiber_mult();
+
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Diametro {:.2} · Longitud {:.1} m",
+                            edge.diameter, edge.length
+                        ))
+                        .size(11.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Flujo {:.1} ({dom_lbl}) · -{:.2} C/s",
+                            edge.flow.abs(),
+                            upkeep
+                        ))
+                        .size(11.0)
+                        .color(BIO_AMBER),
+                    );
+
+                    if !edge.is_calcified && edge.leak_accum > 0.05 {
+                        let leak_frac =
+                            (edge.leak_accum / balance.pests.leak_threshold.max(0.1)).clamp(0.0, 1.0);
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Riesgo de fuga: {:.0}%",
+                                leak_frac * 100.0
+                            ))
+                            .size(10.5)
+                            .color(egui::Color32::from_rgb(255, 132, 112)),
+                        );
+                        paint_thin_progress(
+                            ui,
+                            leak_frac,
+                            180.0,
+                            4.5,
+                            egui::Color32::from_rgb(255, 118, 92),
+                        );
+                    }
+
+                    ui.add_space(2.0);
+                    let action_hint = if interaction.tool == BuildTool::Calcify {
+                        format!("Clic izq.: Calcificar ({:.0} M)", balance.organs.calcify_cost_m)
+                    } else {
+                        let refund = edge.build_cost_n * balance.economy.prune_refund_ratio;
+                        format!("Clic der.: Podar (+{refund:.1} N)")
+                    };
+                    ui.label(
+                        egui::RichText::new(action_hint)
+                            .size(10.5)
+                            .color(egui::Color32::from_rgb(154, 174, 184)),
                     );
                 });
             });
