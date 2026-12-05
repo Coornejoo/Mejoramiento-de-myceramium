@@ -1,5 +1,6 @@
 mod audio;
 mod balance;
+mod genetics;
 mod input;
 mod network;
 mod render;
@@ -22,10 +23,11 @@ use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
 use crate::audio::{AudioEngine, SfxKind, audio_control_system};
 use crate::balance::{Balance, BalanceToast, hot_reload_balance_system};
+use crate::genetics::GeneticsState;
 use crate::input::{
     InteractionState, camera_controls_system, draw_interaction_gizmos_system, network_input_system,
 };
-use crate::network::{MycelialNetwork, network_fixed_update_system};
+use crate::network::{MycelialNetwork, forest_succession_essence, network_fixed_update_system};
 use crate::render::{
     HyphaMaterial, NetworkRenderCache, load_game_sprites_system, sync_network_render_system,
 };
@@ -62,6 +64,7 @@ fn main() {
         .insert_resource(starter_net)
         .insert_resource(season_state)
         .insert_resource(AudioEngine::start())
+        .init_resource::<GeneticsState>()
         .init_resource::<MilestonesState>()
         .init_resource::<PrestigeState>()
         .init_resource::<BalanceToast>()
@@ -72,6 +75,7 @@ fn main() {
         .insert_resource(DebugPanelState {
             open: false,
             show_milestones: true,
+            show_genetics: false,
         })
         .init_resource::<PauseMenuState>()
         .init_resource::<UiActionQueue>()
@@ -141,8 +145,11 @@ fn handle_ui_actions_system(
     mut season: ResMut<SeasonState>,
     mut milestones: ResMut<MilestonesState>,
     mut prestige: ResMut<PrestigeState>,
+    mut genetics: ResMut<GeneticsState>,
     mut interaction: ResMut<InteractionState>,
     mut toast: ResMut<BalanceToast>,
+    audio: Res<AudioEngine>,
+    mut particles: ResMut<ParticleQueue>,
     mut cam_q: Query<&mut Transform, With<Camera2d>>,
 ) {
     if let Some(target_y) = actions.jump_to_y.take()
@@ -153,7 +160,14 @@ fn handle_ui_actions_system(
 
     if actions.save_requested {
         actions.save_requested = false;
-        let save = SaveGame::capture(&network, &soil, &season, &milestones, &prestige);
+        let save = SaveGame::capture(
+            &network,
+            &soil,
+            &season,
+            &milestones,
+            &prestige,
+            &genetics,
+        );
         match save.save_to_path(DEFAULT_SAVE_PATH) {
             Ok(()) => toast.push(format!("Partida guardada en {DEFAULT_SAVE_PATH}"), false),
             Err(err) => toast.push(err, true),
@@ -173,12 +187,59 @@ fn handle_ui_actions_system(
                     &mut season,
                     &mut milestones,
                     &mut prestige,
+                    &mut genetics,
                     &mut interaction,
                 );
                 toast.push("Partida cargada", false);
             }
             Err(err) => toast.push(err, true),
         }
+    }
+
+    if actions.succession_requested {
+        actions.succession_requested = false;
+        let healthy_trees = network
+            .trees
+            .iter()
+            .filter(|t| t.canopy_health >= 0.55)
+            .count();
+        let q_inv = season.last_winter_avg_flow.max(
+            network
+                .edges
+                .iter()
+                .filter(|e| !e.hibernated)
+                .map(|e| e.flow.abs())
+                .sum::<f32>()
+                * 0.5,
+        );
+        let ea = forest_succession_essence(q_inv, balance.prestige.q_base, healthy_trees, 1.5).max(1);
+        prestige.ancestral_essence += ea;
+        prestige.generation += 1;
+        reset_new_game(
+            &mut commands,
+            &balance,
+            &mut render_cache,
+            &mut network,
+            &mut soil,
+            &mut season,
+            &mut milestones,
+            &prestige,
+            &mut interaction,
+        );
+        audio.play_sfx(SfxKind::Milestone);
+        particles.spawn_burst(
+            root_start_pos(),
+            LinearRgba::new(2.8, 1.9, 3.1, 1.0),
+            28,
+            160.0,
+        );
+        toast.push(
+            format!(
+                "Sucesion Forestal: +{ea} ✦ Esencia (Gen {})",
+                prestige.generation
+            ),
+            false,
+        );
     }
 
     if actions.new_game_requested {
@@ -199,7 +260,7 @@ fn handle_ui_actions_system(
 }
 
 fn evaluate_milestones_system(
-    network: Res<MycelialNetwork>,
+    mut network: ResMut<MycelialNetwork>,
     soil: Res<SoilGrid>,
     mut season: ResMut<SeasonState>,
     mut milestones: ResMut<MilestonesState>,
@@ -214,6 +275,18 @@ fn evaluate_milestones_system(
             false,
         );
     }
+
+    if let Some(pest_pos) = network.recent_pest_spawned.take() {
+        audio.play_sfx(SfxKind::PestAlert);
+        particles.spawn_burst(pest_pos, LinearRgba::new(2.4, 0.5, 0.3, 1.0), 14, 80.0);
+        toast.push("Fuga por sobrepresion: nematodo detectado", true);
+    }
+
+    for pos in network.recent_digested_positions.drain(..) {
+        audio.play_sfx(SfxKind::BuildHypha);
+        particles.spawn_burst(pos, LinearRgba::new(0.4, 2.6, 1.6, 1.0), 16, 90.0);
+    }
+
     let completed = milestones.evaluate(&network, &soil, &season);
     if let Some(last) = completed.last() {
         audio.play_sfx(SfxKind::Milestone);

@@ -48,6 +48,7 @@ impl Stratum {
 pub enum DepositKind {
     Water,
     Nitrogen,
+    Minerals,
 }
 
 impl DepositKind {
@@ -55,6 +56,7 @@ impl DepositKind {
         match self {
             DepositKind::Water => "W",
             DepositKind::Nitrogen => "N",
+            DepositKind::Minerals => "M",
         }
     }
 
@@ -62,6 +64,7 @@ impl DepositKind {
         match self {
             DepositKind::Water => "Acuifero (W)",
             DepositKind::Nitrogen => "Veta de Nitrogeno (N)",
+            DepositKind::Minerals => "Veta de Minerales (M)",
         }
     }
 }
@@ -145,6 +148,11 @@ pub fn tree_positions() -> [Vec2; 2] {
         Vec2::new(x0, surface_y_at(x0) - 14.0),
         Vec2::new(x1, surface_y_at(x1) - 14.0),
     ]
+}
+
+/// Posicion de la Raiz del Arbol Madre en las profundidades de Caliza.
+pub fn mother_tree_pos() -> Vec2 {
+    Vec2::new(0.0, -730.0)
 }
 
 /// Curva organica de la superficie del bosque (x en [-1200, 1200]).
@@ -259,10 +267,36 @@ impl SoilGrid {
                 initial: 1100.0,
                 last_rendered_ratio: 1.0,
             },
+            // Vetas de Minerales (M) en Arcilla baja y Caliza
+            Deposit {
+                kind: DepositKind::Minerals,
+                pos: Vec2::new(-320.0, -250.0),
+                radius: 48.0,
+                remaining: 420.0,
+                initial: 420.0,
+                last_rendered_ratio: 1.0,
+            },
+            Deposit {
+                kind: DepositKind::Minerals,
+                pos: Vec2::new(290.0, -310.0),
+                radius: 50.0,
+                remaining: 460.0,
+                initial: 460.0,
+                last_rendered_ratio: 1.0,
+            },
+            Deposit {
+                kind: DepositKind::Minerals,
+                pos: Vec2::new(-210.0, -640.0),
+                radius: 54.0,
+                remaining: 650.0,
+                initial: 650.0,
+                last_rendered_ratio: 1.0,
+            },
         ];
 
         let root_pos = root_start_pos();
         let trees = tree_positions();
+        let mother_pos = mother_tree_pos();
 
         let mut cells = Vec::with_capacity(GRID_W * GRID_H);
         for gy in 0..GRID_H {
@@ -336,6 +370,20 @@ impl SoilGrid {
                 // Corredor limpio entre raiz y arbol joven inicial
                 if dist_to_segment(pos, root_pos, trees[0]) < 42.0 {
                     is_rock = false;
+                }
+                // Santuario del Arbol Madre: camara limpia en centro, barrera parcial de roca
+                // y una fisura natural por el flanco derecho para rodear sin Litofaga
+                let d_mother = pos.distance(mother_pos);
+                if d_mother < 68.0 {
+                    is_rock = false;
+                } else if d_mother >= 74.0 && d_mother <= 132.0 {
+                    let in_right_fissure =
+                        pos.x > mother_pos.x + 52.0 && (pos.y - (mother_pos.y + 30.0)).abs() < 42.0;
+                    if in_right_fissure {
+                        is_rock = false;
+                    } else if pos.y > mother_pos.y - 45.0 {
+                        is_rock = true;
+                    }
                 }
 
                 let hardness = if is_rock {
@@ -475,13 +523,14 @@ impl SoilGrid {
 
     /// Valida una curva de Bezier contra rocas, superficie y limites de longitud,
     /// e integra la dureza del terreno para calcular el costo exacto en N.
-    pub fn validate_bezier(
+    pub fn validate_bezier_with_rock(
         &self,
         pts: [Vec2; 4],
         pixels_per_meter: f32,
         min_px: f32,
         max_px: f32,
         allow_surface_endpoint: bool,
+        allow_rock_pierce: bool,
     ) -> PathCheck {
         let samples = 28usize;
         let mut prev = pts[0];
@@ -508,10 +557,15 @@ impl SoilGrid {
                 if mid.y > surf + surface_margin {
                     block = Some(PathBlockReason::AboveSurface);
                 } else if let Some(cell) = self.cell_at(mid) {
-                    if cell.is_rock {
+                    if cell.is_rock && !allow_rock_pierce {
                         block = Some(PathBlockReason::HardRock);
                     }
-                    weighted_m += (seg / pixels_per_meter) * cell.hardness.max(0.8);
+                    let eff_hardness = if cell.is_rock {
+                        cell.stratum.hardness().max(1.0) * 2.2
+                    } else {
+                        cell.hardness.max(0.8)
+                    };
+                    weighted_m += (seg / pixels_per_meter) * eff_hardness;
                 }
             }
             prev = p;
@@ -647,6 +701,11 @@ impl SoilGrid {
                                 g += intensity * 0.68;
                                 b += intensity * 0.56;
                             }
+                            DepositKind::Minerals => {
+                                r += intensity * 0.62;
+                                g += intensity * 0.18;
+                                b += intensity * 0.88;
+                            }
                         }
 
                         // Anillo sutil marcando el contorno del deposito
@@ -662,6 +721,11 @@ impl SoilGrid {
                                     r += ring * 0.25;
                                     g += ring * 0.95;
                                     b += ring * 0.80;
+                                }
+                                DepositKind::Minerals => {
+                                    r += ring * 0.85;
+                                    g += ring * 0.35;
+                                    b += ring * 1.0;
                                 }
                             }
                         }
@@ -714,7 +778,7 @@ pub fn setup_soil_system(
         Transform::from_xyz(0.0, 0.0, -5.0),
     ));
 
-    // Sprites HD de depositos finitos (Agua y Nitrogeno)
+    // Sprites HD de depositos finitos (Agua, Nitrogeno y Minerales)
     for (idx, dep) in soil.deposits.iter().enumerate() {
         let (img, base_size) = match dep.kind {
             DepositKind::Water => (
@@ -723,6 +787,10 @@ pub fn setup_soil_system(
             ),
             DepositKind::Nitrogen => (
                 sprites.deposit_nitrogen.clone(),
+                Vec2::new(dep.radius * 2.18, dep.radius * 2.14),
+            ),
+            DepositKind::Minerals => (
+                sprites.deposit_mineral.clone(),
                 Vec2::new(dep.radius * 2.18, dep.radius * 2.14),
             ),
         };

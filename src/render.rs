@@ -76,6 +76,9 @@ pub struct NodeSpriteMarker;
 #[derive(Component)]
 pub struct NodeHaloMarker;
 
+#[derive(Component)]
+pub struct NematodeSpriteMarker;
+
 #[derive(ShaderType, Debug, Clone, Copy)]
 pub struct HyphaUniform {
     pub color: LinearRgba,
@@ -118,6 +121,7 @@ struct NodeVisual {
 pub struct NetworkRenderCache {
     edges: HashMap<u32, EdgeVisual>,
     nodes: HashMap<u32, NodeVisual>,
+    nematodes: HashMap<u32, Entity>,
     unit_circle: Option<Handle<Mesh>>,
 }
 
@@ -129,6 +133,9 @@ impl NetworkRenderCache {
         for (_, vis) in self.nodes.drain() {
             commands.entity(vis.sprite_entity).despawn();
             commands.entity(vis.halo_entity).despawn();
+        }
+        for (_, ent) in self.nematodes.drain() {
+            commands.entity(ent).despawn();
         }
     }
 }
@@ -144,7 +151,6 @@ pub fn resource_hdr_color(kind: ResourceKind) -> LinearRgba {
 }
 
 /// Construye una malla `TriangleStrip` organica sobre una curva cubica de Bezier.
-/// `uv.x` almacena distancia recorrida en metros y `uv.y` en [0, 1] el perfil transversal SDF.
 pub fn build_hypha_strip_mesh(pts: [Vec2; 4], diameter: f32, length_m: f32) -> Mesh {
     const SEGMENTS: usize = 26;
     let vert_count = (SEGMENTS + 1) * 2;
@@ -202,9 +208,28 @@ pub fn sync_network_render_system(
     mut color_mats: ResMut<Assets<ColorMaterial>>,
     mut sprite_q: Query<
         (&mut Transform, &mut Sprite),
-        (With<NodeSpriteMarker>, Without<NodeHaloMarker>),
+        (
+            With<NodeSpriteMarker>,
+            Without<NodeHaloMarker>,
+            Without<NematodeSpriteMarker>,
+        ),
     >,
-    mut halo_tf_q: Query<&mut Transform, (With<NodeHaloMarker>, Without<NodeSpriteMarker>)>,
+    mut halo_tf_q: Query<
+        &mut Transform,
+        (
+            With<NodeHaloMarker>,
+            Without<NodeSpriteMarker>,
+            Without<NematodeSpriteMarker>,
+        ),
+    >,
+    mut nem_q: Query<
+        &mut Transform,
+        (
+            With<NematodeSpriteMarker>,
+            Without<NodeSpriteMarker>,
+            Without<NodeHaloMarker>,
+        ),
+    >,
 ) {
     let elapsed = time.elapsed_secs();
     let unit_circle = cache
@@ -217,16 +242,26 @@ pub fn sync_network_render_system(
     for edge in &network.edges {
         alive_edge_ids.insert(edge.id);
 
-        let color = if edge.hibernated {
+        let mut color = if edge.hibernated {
             LinearRgba::new(0.25, 0.26, 0.28, 0.85)
         } else {
             resource_hdr_color(edge.dominant)
         };
+        if edge.is_calcified && !edge.hibernated {
+            let mineral_sheen = LinearRgba::new(2.25, 0.90, 3.10, 1.0);
+            color = LinearRgba::new(
+                color.red * 0.55 + mineral_sheen.red * 0.55,
+                color.green * 0.55 + mineral_sheen.green * 0.55,
+                color.blue * 0.55 + mineral_sheen.blue * 0.55,
+                1.0,
+            );
+        }
+
         let params = Vec4::new(
             edge.flow,
             elapsed,
             if edge.hibernated { 1.0 } else { 0.0 },
-            1.25,
+            if edge.is_calcified { 1.55 } else { 1.25 },
         );
 
         if let Some(vis) = cache.edges.get_mut(&edge.id) {
@@ -290,8 +325,8 @@ pub fn sync_network_render_system(
         let (img, size, halo_r) = node_sprite_spec(node.kind, &sprites, &soil);
         let pulse =
             1.0 + (elapsed * 2.6 + node.id as f32 * 0.9).sin() * 0.045 * (0.4 + node.pressure_visual);
-        let tint = node_sprite_tint(node.kind, node.hibernated, &network);
-        let halo_col = node_halo_color(node.kind, node.hibernated, &network, &soil);
+        let tint = node_sprite_tint(node.kind, node.hibernated, node.valve_closed, &network, &soil);
+        let halo_col = node_halo_color(node.kind, node.hibernated, node.valve_closed, &network, &soil);
 
         if let Some(vis) = cache.nodes.get_mut(&node.id) {
             if let Ok((mut tf, mut sp)) = sprite_q.get_mut(vis.sprite_entity) {
@@ -357,6 +392,43 @@ pub fn sync_network_render_system(
             false
         }
     });
+
+    // 3. Sincronizar nematodos activos
+    let mut alive_nem_ids = HashSet::with_capacity(network.nematodes.len());
+    for nem in &network.nematodes {
+        alive_nem_ids.insert(nem.id);
+        let wiggle = (elapsed * 8.0 + nem.id as f32 * 1.7).sin() * 0.22;
+        if let Some(&ent) = cache.nematodes.get(&nem.id) {
+            if let Ok(mut tf) = nem_q.get_mut(ent) {
+                tf.translation.x = nem.pos.x;
+                tf.translation.y = nem.pos.y;
+                tf.rotation = Quat::from_rotation_z(wiggle);
+            }
+        } else {
+            let ent = commands
+                .spawn((
+                    NematodeSpriteMarker,
+                    Sprite {
+                        image: sprites.pest_nematode.clone(),
+                        custom_size: Some(Vec2::new(38.0, 22.0)),
+                        color: Color::LinearRgba(LinearRgba::new(1.25, 1.15, 1.10, 1.0)),
+                        ..default()
+                    },
+                    Transform::from_xyz(nem.pos.x, nem.pos.y, 3.2),
+                ))
+                .id();
+            cache.nematodes.insert(nem.id, ent);
+        }
+    }
+
+    cache.nematodes.retain(|id, ent| {
+        if alive_nem_ids.contains(id) {
+            true
+        } else {
+            commands.entity(*ent).despawn();
+            false
+        }
+    });
 }
 
 fn node_sprite_spec(
@@ -369,11 +441,14 @@ fn node_sprite_spec(
         NodeKind::Union => (sprites.node_union.clone(), Vec2::new(30.0, 30.0), 13.0),
         NodeKind::Esclerocio => (sprites.node_esclerocio.clone(), Vec2::new(46.0, 45.0), 22.0),
         NodeKind::CorazonOsmotico => (sprites.node_osmotico.clone(), Vec2::new(38.0, 54.0), 22.0),
+        NodeKind::Valvula => (sprites.node_valvula.clone(), Vec2::new(38.0, 35.0), 17.0),
+        NodeKind::Carnivoro => (sprites.node_carnivoro.clone(), Vec2::new(48.0, 47.0), 22.0),
+        NodeKind::ArbolMadre => (sprites.mother_tree_heart.clone(), Vec2::new(96.0, 89.0), 44.0),
         NodeKind::Extractor { deposit_idx } => match soil.deposits.get(deposit_idx).map(|d| d.kind) {
             Some(DepositKind::Water) => {
                 (sprites.node_extractor_w.clone(), Vec2::new(38.0, 48.0), 19.0)
             }
-            Some(DepositKind::Nitrogen) | None => {
+            Some(DepositKind::Nitrogen) | Some(DepositKind::Minerals) | None => {
                 (sprites.node_extractor_n.clone(), Vec2::new(46.0, 44.0), 19.0)
             }
         },
@@ -381,7 +456,13 @@ fn node_sprite_spec(
     }
 }
 
-fn node_sprite_tint(kind: NodeKind, hibernated: bool, network: &MycelialNetwork) -> Color {
+fn node_sprite_tint(
+    kind: NodeKind,
+    hibernated: bool,
+    valve_closed: bool,
+    network: &MycelialNetwork,
+    soil: &SoilGrid,
+) -> Color {
     if hibernated {
         return Color::srgba(0.45, 0.48, 0.54, 0.88);
     }
@@ -390,6 +471,18 @@ fn node_sprite_tint(kind: NodeKind, hibernated: bool, network: &MycelialNetwork)
             Color::LinearRgba(LinearRgba::new(1.18, 1.12, 1.02, 1.0))
         }
         NodeKind::CorazonOsmotico => Color::LinearRgba(LinearRgba::new(1.06, 1.18, 1.28, 1.0)),
+        NodeKind::Valvula => {
+            if valve_closed {
+                Color::LinearRgba(LinearRgba::new(1.45, 0.65, 0.70, 1.0))
+            } else {
+                Color::LinearRgba(LinearRgba::new(1.12, 1.05, 1.25, 1.0))
+            }
+        }
+        NodeKind::Carnivoro => Color::LinearRgba(LinearRgba::new(1.15, 1.22, 1.12, 1.0)),
+        NodeKind::ArbolMadre => {
+            let k = 0.75 + 0.55 * (network.mother_awakening / 100.0);
+            Color::LinearRgba(LinearRgba::new(k * 1.12, k, k * 1.18, 1.0))
+        }
         NodeKind::Arbol { tree_idx } => {
             let h = network
                 .trees
@@ -399,7 +492,13 @@ fn node_sprite_tint(kind: NodeKind, hibernated: bool, network: &MycelialNetwork)
             let k = 0.65 + 0.50 * h;
             Color::LinearRgba(LinearRgba::new(k, k * 1.05, k * 0.95, 1.0))
         }
-        NodeKind::Extractor { .. } => Color::LinearRgba(LinearRgba::new(1.12, 1.18, 1.22, 1.0)),
+        NodeKind::Extractor { deposit_idx } => {
+            if soil.deposits.get(deposit_idx).map(|d| d.kind) == Some(DepositKind::Minerals) {
+                Color::LinearRgba(LinearRgba::new(1.45, 0.80, 1.65, 1.0))
+            } else {
+                Color::LinearRgba(LinearRgba::new(1.12, 1.18, 1.22, 1.0))
+            }
+        }
         NodeKind::Union => Color::LinearRgba(LinearRgba::new(1.05, 1.08, 1.10, 1.0)),
     }
 }
@@ -407,6 +506,7 @@ fn node_sprite_tint(kind: NodeKind, hibernated: bool, network: &MycelialNetwork)
 fn node_halo_color(
     kind: NodeKind,
     hibernated: bool,
+    valve_closed: bool,
     network: &MycelialNetwork,
     soil: &SoilGrid,
 ) -> LinearRgba {
@@ -417,10 +517,23 @@ fn node_halo_color(
         NodeKind::Raiz => LinearRgba::new(2.20, 1.45, 0.38, 0.36),
         NodeKind::Esclerocio => LinearRgba::new(2.40, 1.55, 0.28, 0.32),
         NodeKind::CorazonOsmotico => LinearRgba::new(0.45, 1.65, 2.85, 0.36),
+        NodeKind::Valvula => {
+            if valve_closed {
+                LinearRgba::new(2.35, 0.45, 0.45, 0.38)
+            } else {
+                LinearRgba::new(1.55, 0.70, 2.45, 0.28)
+            }
+        }
+        NodeKind::Carnivoro => LinearRgba::new(0.55, 2.15, 1.25, 0.30),
+        NodeKind::ArbolMadre => {
+            let a = network.mother_awakening / 100.0;
+            LinearRgba::new(1.60 + 1.40 * a, 0.95 + 0.90 * a, 2.20 + 0.80 * a, 0.25 + 0.25 * a)
+        }
         NodeKind::Union => LinearRgba::new(0.75, 1.30, 1.45, 0.24),
         NodeKind::Extractor { deposit_idx } => match soil.deposits.get(deposit_idx).map(|d| d.kind) {
             Some(DepositKind::Water) => LinearRgba::new(0.45, 1.45, 2.65, 0.34),
             Some(DepositKind::Nitrogen) => LinearRgba::new(0.25, 2.35, 1.85, 0.34),
+            Some(DepositKind::Minerals) => LinearRgba::new(2.15, 0.65, 2.95, 0.36),
             None => LinearRgba::new(0.80, 0.85, 0.95, 0.20),
         },
         NodeKind::Arbol { tree_idx } => {

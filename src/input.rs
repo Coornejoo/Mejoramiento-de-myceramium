@@ -7,6 +7,7 @@ use bevy_egui::EguiContexts;
 
 use crate::audio::{AudioEngine, SfxKind};
 use crate::balance::{Balance, BalanceToast};
+use crate::genetics::GeneticsState;
 use crate::network::{MycelialNetwork, NodeKind, Stock};
 use crate::soil::{
     PathBlockReason, PathCheck, SoilGrid, WORLD_H, WORLD_W, eval_cubic_bezier,
@@ -20,22 +21,30 @@ pub enum BuildTool {
     Union,
     Esclerocio,
     CorazonOsmotico,
+    Calcify,
+    Valvula,
+    Carnivoro,
 }
 
 impl BuildTool {
     pub fn extra_cost_n(self, balance: &Balance) -> f32 {
         match self {
-            BuildTool::Union => 0.0,
             BuildTool::Esclerocio => balance.organs.esclerocio_extra_n,
             BuildTool::CorazonOsmotico => balance.organs.osmotico_extra_n,
+            BuildTool::Valvula => balance.organs.valvula_extra_n,
+            BuildTool::Carnivoro => balance.organs.carnivoro_extra_n,
+            BuildTool::Union | BuildTool::Calcify => 0.0,
         }
     }
 
-    pub fn target_node_kind(self) -> NodeKind {
+    pub fn target_node_kind(self) -> Option<NodeKind> {
         match self {
-            BuildTool::Union => NodeKind::Union,
-            BuildTool::Esclerocio => NodeKind::Esclerocio,
-            BuildTool::CorazonOsmotico => NodeKind::CorazonOsmotico,
+            BuildTool::Union => Some(NodeKind::Union),
+            BuildTool::Esclerocio => Some(NodeKind::Esclerocio),
+            BuildTool::CorazonOsmotico => Some(NodeKind::CorazonOsmotico),
+            BuildTool::Valvula => Some(NodeKind::Valvula),
+            BuildTool::Carnivoro => Some(NodeKind::Carnivoro),
+            BuildTool::Calcify => None,
         }
     }
 
@@ -44,6 +53,9 @@ impl BuildTool {
             BuildTool::Union => "Union",
             BuildTool::Esclerocio => "Bulbo Esclerocio",
             BuildTool::CorazonOsmotico => "Corazon Osmotico",
+            BuildTool::Calcify => "Calcificar Hifa",
+            BuildTool::Valvula => "Valvula Septal",
+            BuildTool::Carnivoro => "Hongo Carnivoro",
         }
     }
 }
@@ -99,6 +111,7 @@ pub fn camera_controls_system(
     mut cam_q: Query<(&Camera, &GlobalTransform, &mut Transform, &mut Projection), With<Camera2d>>,
     mut state: ResMut<InteractionState>,
     mut pause_menu: ResMut<crate::ui::PauseMenuState>,
+    mut debug_panel: ResMut<crate::ui::DebugPanelState>,
 ) {
     let ui_wants_pointer = contexts
         .ctx_mut()
@@ -120,6 +133,14 @@ pub fn camera_controls_system(
             state.tool = BuildTool::Esclerocio;
         } else if keys.just_pressed(KeyCode::Digit3) {
             state.tool = BuildTool::CorazonOsmotico;
+        } else if keys.just_pressed(KeyCode::Digit4) {
+            state.tool = BuildTool::Calcify;
+        } else if keys.just_pressed(KeyCode::Digit5) {
+            state.tool = BuildTool::Valvula;
+        } else if keys.just_pressed(KeyCode::Digit6) {
+            state.tool = BuildTool::Carnivoro;
+        } else if keys.just_pressed(KeyCode::KeyG) {
+            debug_panel.show_genetics = !debug_panel.show_genetics;
         }
 
         if keys.just_pressed(KeyCode::Space) {
@@ -138,7 +159,6 @@ pub fn camera_controls_system(
         return;
     };
 
-    // 1. Zoom suave con rueda del raton
     if !ui_wants_pointer {
         for ev in wheel_events.read() {
             let delta = match ev.unit {
@@ -161,7 +181,6 @@ pub fn camera_controls_system(
         1.0
     };
 
-    // 2. Panning con WASD / Flechas
     if !ui_wants_keyboard {
         let mut dir = Vec2::ZERO;
         if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
@@ -190,7 +209,6 @@ pub fn camera_controls_system(
         }
     }
 
-    // 3. Panning arrastrando con boton central
     let cursor_world = window_q
         .single()
         .ok()
@@ -210,7 +228,6 @@ pub fn camera_controls_system(
         state.pan_world_anchor = None;
     }
 
-    // Limitar camara dentro del corte lateral 2400 x 1800 px con margen suave
     cam_tf.translation.x = cam_tf.translation.x.clamp(-WORLD_W * 0.48, WORLD_W * 0.48);
     cam_tf.translation.y = cam_tf.translation.y.clamp(-WORLD_H * 0.46, WORLD_H * 0.44);
 }
@@ -222,6 +239,7 @@ pub fn network_input_system(
     cam_q: Query<(&Camera, &GlobalTransform, &Projection), With<Camera2d>>,
     balance: Res<Balance>,
     soil: Res<SoilGrid>,
+    genetics: Res<GeneticsState>,
     mut network: ResMut<MycelialNetwork>,
     mut state: ResMut<InteractionState>,
     mut toast: ResMut<BalanceToast>,
@@ -233,6 +251,7 @@ pub fn network_input_system(
         state.drag = None;
         return;
     }
+
     let ui_wants_pointer = contexts
         .ctx_mut()
         .map(|ctx| ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui())
@@ -258,7 +277,7 @@ pub fn network_input_system(
     let node_pick_r = (26.0 * zoom.clamp(0.75, 1.8)).clamp(20.0, 44.0);
     let edge_pick_r = (16.0 * zoom.clamp(0.75, 1.8)).clamp(12.0, 28.0);
 
-    state.hovered_node = if ui_wants_pointer {
+    state.hovered_node = if ui_wants_pointer || state.tool == BuildTool::Calcify {
         None
     } else {
         network.find_nearest_node(cursor_world, node_pick_r)
@@ -269,12 +288,43 @@ pub fn network_input_system(
         network.find_nearest_edge(cursor_world, edge_pick_r)
     };
 
+    // Herramienta [4] Calcificar: clic izquierdo sobre cualquier arista para blindarla con M
+    if state.tool == BuildTool::Calcify {
+        if mouse_buttons.just_pressed(MouseButton::Left) && !ui_wants_pointer {
+            if let Some(edge_idx) = state.hovered_edge {
+                let mid = network
+                    .edges
+                    .get(edge_idx)
+                    .map(|e| eval_cubic_bezier(e.control_points_bezier, 0.5))
+                    .unwrap_or(cursor_world);
+                match network.calcify_edge(edge_idx, balance.organs.calcify_cost_m) {
+                    Ok(()) => {
+                        particles.spawn_burst(mid, LinearRgba::new(2.2, 0.7, 3.0, 1.0), 16, 85.0);
+                        audio.play_sfx(SfxKind::EvolveOrgan);
+                        toast.push(
+                            format!("Hifa calcificada (-{:.0} M)", balance.organs.calcify_cost_m),
+                            false,
+                        );
+                    }
+                    Err(msg) => toast.push(msg, true),
+                }
+            }
+        }
+        return;
+    }
+
     // 1. Iniciar trazado con clic izquierdo desde cualquier nodo existente
     if mouse_buttons.just_pressed(MouseButton::Left) && !ui_wants_pointer {
         if let Some(src_idx) = state.hovered_node {
-            if let Some(drag) =
-                evaluate_drag(src_idx, cursor_world, state.tool, &network, &soil, &balance)
-            {
+            if let Some(drag) = evaluate_drag(
+                src_idx,
+                cursor_world,
+                state.tool,
+                &network,
+                &soil,
+                &balance,
+                &genetics,
+            ) {
                 state.drag = Some(drag);
             }
         }
@@ -283,12 +333,19 @@ pub fn network_input_system(
     // 2. Actualizar curva de previsualizacion mientras se arrastra
     if mouse_buttons.pressed(MouseButton::Left) {
         if let Some(src_idx) = state.drag.as_ref().map(|d| d.source_node) {
-            state.drag = evaluate_drag(src_idx, cursor_world, state.tool, &network, &soil, &balance);
+            state.drag = evaluate_drag(
+                src_idx,
+                cursor_world,
+                state.tool,
+                &network,
+                &soil,
+                &balance,
+                &genetics,
+            );
         }
     }
 
-    // 3. Soltar clic izquierdo: evolucionar nodo Union si fue clic corto sobre el mismo nodo,
-    //    o confirmar creacion de nuevo nodo/arista si el arrastre es valido.
+    // 3. Soltar clic izquierdo: conmutar valvula, evolucionar nodo Union o crear nuevo nodo/arista
     if mouse_buttons.just_released(MouseButton::Left) {
         if let Some(drag) = state.drag.take() {
             let clicked_same_node = network
@@ -298,22 +355,43 @@ pub fn network_input_system(
                 .map(|n| n.pos.distance(cursor_world) <= 22.0)
                 .unwrap_or(false);
 
-            if clicked_same_node && state.tool != BuildTool::Union {
-                let target_kind = state.tool.target_node_kind();
-                match network.upgrade_union_node(drag.source_node, target_kind, &balance) {
-                    Ok(()) => {
-                        if let Some(Some(n)) = network.nodes.get(drag.source_node) {
-                            particles.spawn_burst(
-                                n.pos,
-                                LinearRgba::new(2.2, 1.8, 0.5, 1.0),
-                                16,
-                                95.0,
-                            );
-                        }
-                        audio.play_sfx(SfxKind::EvolveOrgan);
-                        toast.push(format!("Nodo evolucionado a {}", state.tool.label()), false);
+            if clicked_same_node {
+                let is_valve = network
+                    .nodes
+                    .get(drag.source_node)
+                    .and_then(|s| s.as_ref())
+                    .map(|n| n.kind == NodeKind::Valvula)
+                    .unwrap_or(false);
+                if is_valve {
+                    if let Some(closed) = network.toggle_valve(drag.source_node) {
+                        audio.play_sfx(SfxKind::BuildHypha);
+                        toast.push(
+                            if closed {
+                                "Valvula cerrada manualmente"
+                            } else {
+                                "Valvula abierta"
+                            },
+                            false,
+                        );
                     }
-                    Err(msg) => toast.push(msg, true),
+                } else if let Some(target_kind) = state.tool.target_node_kind()
+                    && target_kind != NodeKind::Union
+                {
+                    match network.upgrade_union_node(drag.source_node, target_kind, &balance) {
+                        Ok(()) => {
+                            if let Some(Some(n)) = network.nodes.get(drag.source_node) {
+                                particles.spawn_burst(
+                                    n.pos,
+                                    LinearRgba::new(2.2, 1.8, 0.5, 1.0),
+                                    16,
+                                    95.0,
+                                );
+                            }
+                            audio.play_sfx(SfxKind::EvolveOrgan);
+                            toast.push(format!("Nodo evolucionado a {}", state.tool.label()), false);
+                        }
+                        Err(msg) => toast.push(msg, true),
+                    }
                 }
             } else if drag.path_check.valid && drag.can_afford && !drag.already_connected {
                 if network.spend_nitrogen(drag.source_node, drag.cost_n) {
@@ -332,11 +410,13 @@ pub fn network_input_system(
                         )
                     } else {
                         let (kind, volume) = match state.tool {
-                            BuildTool::Union => (NodeKind::Union, 10.0),
                             BuildTool::Esclerocio => {
                                 (NodeKind::Esclerocio, balance.organs.esclerocio_volume)
                             }
                             BuildTool::CorazonOsmotico => (NodeKind::CorazonOsmotico, 18.0),
+                            BuildTool::Valvula => (NodeKind::Valvula, 10.0),
+                            BuildTool::Carnivoro => (NodeKind::Carnivoro, 14.0),
+                            BuildTool::Union | BuildTool::Calcify => (NodeKind::Union, 10.0),
                         };
                         network.add_node(drag.target_world, kind, Stock::default(), volume, ppm)
                     };
@@ -387,6 +467,7 @@ fn evaluate_drag(
     network: &MycelialNetwork,
     soil: &SoilGrid,
     balance: &Balance,
+    genetics: &GeneticsState,
 ) -> Option<ActiveDrag> {
     let src_pos = network.nodes.get(source_node)?.as_ref()?.pos;
 
@@ -423,12 +504,13 @@ fn evaluate_drag(
     let preview_pts = organic_bezier_points(src_pos, target_world, seed);
 
     let ppm = balance.world.pixels_per_meter.max(1.0);
-    let path_check = soil.validate_bezier(
+    let path_check = soil.validate_bezier_with_rock(
         preview_pts,
         ppm,
         balance.economy.min_segment_px,
         balance.economy.max_segment_px,
         allow_surface_end,
+        genetics.can_pierce_rock(),
     );
 
     let base_cost = (path_check.weighted_hardness_meters * balance.economy.build_cost_n_per_meter)
@@ -489,11 +571,12 @@ pub fn draw_interaction_gizmos_system(
     if let Some(edge_idx) = state.hovered_edge
         && let Some(edge) = network.edges.get(edge_idx)
     {
-        draw_bezier_gizmo(
-            &mut gizmos,
-            edge.control_points_bezier,
-            Color::LinearRgba(LinearRgba::new(2.4, 0.55, 0.35, 0.95)),
-        );
+        let col = if state.tool == BuildTool::Calcify {
+            Color::LinearRgba(LinearRgba::new(2.2, 0.85, 3.0, 0.95))
+        } else {
+            Color::LinearRgba(LinearRgba::new(2.4, 0.55, 0.35, 0.95))
+        };
+        draw_bezier_gizmo(&mut gizmos, edge.control_points_bezier, col);
     }
 
     if let Some(drag) = &state.drag {
@@ -534,7 +617,7 @@ fn draw_bezier_gizmo(gizmos: &mut Gizmos, pts: [Vec2; 4], color: Color) {
 
 pub fn block_reason_label(reason: PathBlockReason) -> &'static str {
     match reason {
-        PathBlockReason::HardRock => "Bloqueado: roca dura",
+        PathBlockReason::HardRock => "Bloqueado: roca dura (usa Cepa Litofaga [G])",
         PathBlockReason::AboveSurface => "Bloqueado: sobre la superficie",
         PathBlockReason::TooShort => "Segmento muy corto",
         PathBlockReason::TooLong => "Demasiado largo (crea un nodo Union intermedio)",

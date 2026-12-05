@@ -18,6 +18,8 @@ pub struct Balance {
     pub economy: EconomyBalance,
     pub seasons: SeasonsBalance,
     pub organs: OrgansBalance,
+    pub pests: PestsBalance,
+    pub prestige: PrestigeBalance,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +79,7 @@ pub struct TreesBalance {
 pub struct ExtractionBalance {
     pub rate_w: f32,
     pub rate_n: f32,
+    pub rate_m: f32,
     pub deposit_min_trickle_ratio: f32,
     pub c_cost_base: f32,
     pub c_cost_per_meter: f32,
@@ -84,6 +87,7 @@ pub struct ExtractionBalance {
     pub node_capacity_w: f32,
     pub node_capacity_n: f32,
     pub node_capacity_c: f32,
+    pub node_capacity_m: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +125,30 @@ pub struct OrgansBalance {
     pub osmotico_extra_n: f32,
     pub osmotico_pump: f32,
     pub osmotico_c_cost: f32,
+    pub calcify_cost_m: f32,
+    pub valvula_extra_n: f32,
+    pub valvula_close_radius_px: f32,
+    pub carnivoro_extra_n: f32,
+    pub carnivoro_radius_px: f32,
+    pub carnivoro_digest_secs: f32,
+    pub carnivoro_reward_n: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PestsBalance {
+    pub overpressure_flow_ratio: f32,
+    pub leak_threshold: f32,
+    pub max_nematodes: usize,
+    pub nematode_speed_px: f32,
+    pub nematode_drain_c_per_sec: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrestigeBalance {
+    pub q_base: f32,
+    pub mother_tree_awake_rate: f32,
 }
 
 impl Default for WorldBalance {
@@ -190,6 +218,7 @@ impl Default for ExtractionBalance {
         Self {
             rate_w: 9.5,
             rate_n: 7.0,
+            rate_m: 4.2,
             deposit_min_trickle_ratio: 0.15,
             c_cost_base: 0.45,
             c_cost_per_meter: 0.08,
@@ -197,6 +226,7 @@ impl Default for ExtractionBalance {
             node_capacity_w: 120.0,
             node_capacity_n: 120.0,
             node_capacity_c: 140.0,
+            node_capacity_m: 90.0,
         }
     }
 }
@@ -240,6 +270,34 @@ impl Default for OrgansBalance {
             osmotico_extra_n: 20.0,
             osmotico_pump: 5.8,
             osmotico_c_cost: 0.55,
+            calcify_cost_m: 12.0,
+            valvula_extra_n: 14.0,
+            valvula_close_radius_px: 95.0,
+            carnivoro_extra_n: 18.0,
+            carnivoro_radius_px: 165.0,
+            carnivoro_digest_secs: 2.0,
+            carnivoro_reward_n: 18.0,
+        }
+    }
+}
+
+impl Default for PestsBalance {
+    fn default() -> Self {
+        Self {
+            overpressure_flow_ratio: 0.82,
+            leak_threshold: 3.5,
+            max_nematodes: 6,
+            nematode_speed_px: 42.0,
+            nematode_drain_c_per_sec: 0.90,
+        }
+    }
+}
+
+impl Default for PrestigeBalance {
+    fn default() -> Self {
+        Self {
+            q_base: 12.0,
+            mother_tree_awake_rate: 3.2,
         }
     }
 }
@@ -256,6 +314,8 @@ impl Default for Balance {
             economy: EconomyBalance::default(),
             seasons: SeasonsBalance::default(),
             organs: OrgansBalance::default(),
+            pests: PestsBalance::default(),
+            prestige: PrestigeBalance::default(),
         }
     }
 }

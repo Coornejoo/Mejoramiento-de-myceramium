@@ -53,6 +53,7 @@ litter_n_to_collar_per_sec = 0.28
 # Tasas de extraccion en nodos Extractor (unidades / segundo)
 rate_w = 9.5
 rate_n = 7.0
+rate_m = 4.2
 # Goteo minimo renovable estilo Factorio cuando un deposito finito llega a 0
 deposit_min_trickle_ratio = 0.15
 # Consumo energetico en Glucosa (C/s) para extraer y bombear contra profundidad
@@ -63,6 +64,7 @@ min_unpowered_efficiency = 0.20
 node_capacity_w = 120.0
 node_capacity_n = 120.0
 node_capacity_c = 140.0
+node_capacity_m = 90.0
 
 [economy]
 # Costo fijo por metro * dureza del estrato (sin inflacion artificial)
@@ -96,3 +98,21 @@ esclerocio_cap_mult = 3.2
 osmotico_extra_n = 20.0
 osmotico_pump = 5.8
 osmotico_c_cost = 0.55
+calcify_cost_m = 12.0
+valvula_extra_n = 14.0
+valvula_close_radius_px = 95.0
+carnivoro_extra_n = 18.0
+carnivoro_radius_px = 165.0
+carnivoro_digest_secs = 2.0
+carnivoro_reward_n = 18.0
+
+[pests]
+overpressure_flow_ratio = 0.82
+leak_threshold = 3.5
+max_nematodes = 6
+nematode_speed_px = 42.0
+nematode_drain_c_per_sec = 0.90
+
+[prestige]
+q_base = 12.0
+mother_tree_awake_rate = 3.2

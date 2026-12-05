@@ -1,8 +1,9 @@
 use bevy::prelude::*;
 
 use crate::balance::Balance;
+use crate::genetics::GeneticsState;
 use crate::network::{MycelialNetwork, NodeKind};
-use crate::soil::SoilGrid;
+use crate::soil::{DepositKind, SoilGrid};
 
 #[derive(Debug, Clone)]
 pub struct PendingBurst {
@@ -115,32 +116,59 @@ pub fn update_burst_particles_system(
     }
 }
 
-/// Anillos visuales de llenado en Bulbos Esclerocios y barras de capacidad de depositos (con Alt).
+/// Anillos visuales de llenado en Esclerocios/Arbol Madre, radio de Carnivoros y barras con Alt.
 pub fn draw_organ_and_deposit_overlays_system(
     mut gizmos: Gizmos,
     keys: Res<ButtonInput<KeyCode>>,
     network: Res<MycelialNetwork>,
     soil: Res<SoilGrid>,
     balance: Res<Balance>,
+    genetics: Res<GeneticsState>,
 ) {
     let show_deposits = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
 
     let esclerocio_cap = (balance.extraction.node_capacity_w
         + balance.extraction.node_capacity_n
-        + balance.extraction.node_capacity_c)
-        * balance.organs.esclerocio_cap_mult;
+        + balance.extraction.node_capacity_c
+        + balance.extraction.node_capacity_m)
+        * balance.organs.esclerocio_cap_mult
+        * genetics.esclerocio_cap_mult();
+
+    let carn_r = balance.organs.carnivoro_radius_px * genetics.carnivoro_radius_mult();
 
     for node in network.nodes.iter().flatten() {
-        if node.kind == NodeKind::Esclerocio {
-            let fill = ((node.stock.w + node.stock.n + node.stock.c) / esclerocio_cap.max(1.0))
+        match node.kind {
+            NodeKind::Esclerocio => {
+                let fill = ((node.stock.w + node.stock.n + node.stock.c + node.stock.m)
+                    / esclerocio_cap.max(1.0))
                 .clamp(0.0, 1.0);
-            let angle = fill * std::f32::consts::TAU;
-            gizmos.arc_2d(
-                Isometry2d::from_translation(node.pos),
-                angle,
-                27.0,
-                Color::LinearRgba(LinearRgba::new(2.3, 1.65, 0.35, 0.90)),
-            );
+                let angle = fill * std::f32::consts::TAU;
+                gizmos.arc_2d(
+                    Isometry2d::from_translation(node.pos),
+                    angle,
+                    27.0,
+                    Color::LinearRgba(LinearRgba::new(2.3, 1.65, 0.35, 0.90)),
+                );
+            }
+            NodeKind::ArbolMadre => {
+                let frac = (network.mother_awakening / 100.0).clamp(0.0, 1.0);
+                if frac > 0.01 {
+                    gizmos.arc_2d(
+                        Isometry2d::from_translation(node.pos),
+                        frac * std::f32::consts::TAU,
+                        50.0,
+                        Color::LinearRgba(LinearRgba::new(2.6, 1.8, 2.8, 0.95)),
+                    );
+                }
+            }
+            NodeKind::Carnivoro if !network.nematodes.is_empty() => {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(node.pos),
+                    carn_r,
+                    Color::srgba(0.25, 0.85, 0.55, 0.22),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -148,8 +176,9 @@ pub fn draw_organ_and_deposit_overlays_system(
         for dep in &soil.deposits {
             let r = dep.ratio();
             let col = match dep.kind {
-                crate::soil::DepositKind::Water => Color::srgb(0.42, 0.78, 1.0),
-                crate::soil::DepositKind::Nitrogen => Color::srgb(0.28, 0.92, 0.82),
+                DepositKind::Water => Color::srgb(0.42, 0.78, 1.0),
+                DepositKind::Nitrogen => Color::srgb(0.28, 0.92, 0.82),
+                DepositKind::Minerals => Color::srgb(0.82, 0.45, 0.98),
             };
             let w = 48.0;
             let base = dep.pos + Vec2::new(-w * 0.5, dep.radius + 10.0);

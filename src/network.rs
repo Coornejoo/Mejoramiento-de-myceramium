@@ -4,10 +4,11 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::balance::Balance;
+use crate::genetics::GeneticsState;
 use crate::seasons::{Season, SeasonState};
 use crate::soil::{
-    DepositKind, SoilGrid, eval_cubic_bezier, organic_bezier_points, root_start_pos, surface_y_at,
-    tree_positions,
+    DepositKind, SoilGrid, eval_cubic_bezier, mother_tree_pos, organic_bezier_points,
+    root_start_pos, surface_y_at, tree_positions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,20 +16,25 @@ pub enum ResourceKind {
     Water,
     Glucose,
     Nitrogen,
-    #[allow(dead_code)]
     Minerals,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Stock {
     pub w: f32,
     pub n: f32,
     pub c: f32,
+    pub m: f32,
 }
 
 impl Stock {
     pub fn new(w: f32, n: f32, c: f32) -> Self {
-        Self { w, n, c }
+        Self { w, n, c, m: 0.0 }
+    }
+
+    pub fn new_with_m(w: f32, n: f32, c: f32, m: f32) -> Self {
+        Self { w, n, c, m }
     }
 }
 
@@ -40,6 +46,9 @@ pub enum NodeKind {
     Arbol { tree_idx: usize },
     Esclerocio,
     CorazonOsmotico,
+    Valvula,
+    Carnivoro,
+    ArbolMadre,
 }
 
 impl NodeKind {
@@ -51,6 +60,9 @@ impl NodeKind {
             NodeKind::Arbol { .. } => "Arbol",
             NodeKind::Esclerocio => "Bulbo Esclerocio",
             NodeKind::CorazonOsmotico => "Corazon Osmotico",
+            NodeKind::Valvula => "Valvula Septal",
+            NodeKind::Carnivoro => "Hongo Carnivoro",
+            NodeKind::ArbolMadre => "Raiz del Arbol Madre",
         }
     }
 }
@@ -68,6 +80,10 @@ pub struct NetworkNode {
     pub pressure_visual: f32,
     /// Eficiencia energetica en [min_unpowered, 1.0] segun Glucosa (C) recibida.
     pub power_efficiency: f32,
+    #[serde(default)]
+    pub valve_closed: bool,
+    #[serde(default)]
+    pub valve_manual_closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,12 +99,25 @@ pub struct NetworkEdge {
     pub flow_w: f32,
     pub flow_n: f32,
     pub flow_c: f32,
+    #[serde(default)]
+    pub flow_m: f32,
     pub dominant: ResourceKind,
     pub control_points_bezier: [Vec2; 4],
     pub is_calcified: bool,
     pub hibernated: bool,
     pub build_cost_n: f32,
     pub starve_timer: f32,
+    #[serde(default)]
+    pub leak_accum: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Nematode {
+    pub id: u32,
+    pub pos: Vec2,
+    pub target_node: usize,
+    pub trapped_by: Option<usize>,
+    pub digest_progress: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,9 +149,11 @@ pub struct NetworkTelemetry {
     pub total_w: f32,
     pub total_n: f32,
     pub total_c: f32,
+    pub total_m: f32,
     pub rate_w: f32,
     pub rate_n: f32,
     pub rate_c: f32,
+    pub rate_m: f32,
     pub c_prod_rate: f32,
     pub c_upkeep_rate: f32,
     pub active_edges: usize,
@@ -137,10 +168,16 @@ pub struct MycelialNetwork {
     pub nodes: Vec<Option<NetworkNode>>,
     pub edges: Vec<NetworkEdge>,
     pub trees: Vec<TreeState>,
+    pub nematodes: Vec<Nematode>,
     pub root_idx: usize,
+    pub mother_tree_idx: usize,
+    pub mother_awakening: f32,
     pub next_node_id: u32,
     pub next_edge_id: u32,
+    pub next_nematode_id: u32,
     pub telemetry: NetworkTelemetry,
+    pub recent_pest_spawned: Option<Vec2>,
+    pub recent_digested_positions: Vec<Vec2>,
 }
 
 // ============================================================================
@@ -212,6 +249,23 @@ pub fn michaelis_menten_glucose(c_max: f32, flow_nw: f32, k_m: f32) -> f32 {
     c_max * (flow_nw / denom)
 }
 
+/// 6. Formula de Sucesion Forestal (prestigio ecologico por caudal sostenible en invierno):
+///    E_a = floor( (Q_inv / Q_base)^0.65 * (1 + 0.2 * A_sanos) * B_estrato )
+#[inline]
+pub fn forest_succession_essence(
+    q_inv: f32,
+    q_base: f32,
+    healthy_trees: usize,
+    stratum_bonus: f32,
+) -> u32 {
+    if q_inv <= 0.0 || q_base <= 0.0 {
+        return 0;
+    }
+    let ratio = (q_inv / q_base).powf(0.65);
+    let tree_mult = 1.0 + 0.2 * (healthy_trees as f32);
+    (ratio * tree_mult * stratum_bonus.max(1.0)).floor().max(0.0) as u32
+}
+
 // ============================================================================
 // Construccion, edicion y simulacion del grafo O(|V| + |E|)
 // ============================================================================
@@ -222,14 +276,21 @@ impl MycelialNetwork {
             nodes: Vec::with_capacity(64),
             edges: Vec::with_capacity(96),
             trees: Vec::with_capacity(2),
+            nematodes: Vec::with_capacity(8),
             root_idx: 0,
+            mother_tree_idx: 0,
+            mother_awakening: 0.0,
             next_node_id: 1,
             next_edge_id: 1,
+            next_nematode_id: 1,
             telemetry: NetworkTelemetry::default(),
+            recent_pest_spawned: None,
+            recent_digested_positions: Vec::new(),
         };
 
         let root_pos = root_start_pos();
         let trees_pos = tree_positions();
+        let mother_pos = mother_tree_pos();
         let ppm = balance.world.pixels_per_meter.max(1.0);
 
         let root_idx = net.add_node(
@@ -259,6 +320,14 @@ impl MycelialNetwork {
             14.0,
             ppm,
         );
+        let mother_idx = net.add_node(
+            mother_pos,
+            NodeKind::ArbolMadre,
+            Stock::default(),
+            22.0,
+            ppm,
+        );
+        net.mother_tree_idx = mother_idx;
 
         net.trees.push(TreeState {
             name: "Roble Joven".to_string(),
@@ -314,6 +383,8 @@ impl MycelialNetwork {
             hibernated: false,
             pressure_visual: 0.0,
             power_efficiency: 1.0,
+            valve_closed: false,
+            valve_manual_closed: false,
         };
         self.nodes.push(Some(node));
         self.nodes.len() - 1
@@ -343,12 +414,14 @@ impl MycelialNetwork {
             flow_w: 0.0,
             flow_n: 0.0,
             flow_c: 0.0,
+            flow_m: 0.0,
             dominant: ResourceKind::Glucose,
             control_points_bezier,
             is_calcified: false,
             hibernated: false,
             build_cost_n,
             starve_timer: 0.0,
+            leak_accum: 0.0,
         });
         Some(id)
     }
@@ -365,6 +438,55 @@ impl MycelialNetwork {
             .flatten()
             .map(|n| n.stock.n)
             .sum()
+    }
+
+    pub fn total_minerals(&self) -> f32 {
+        self.nodes.iter().flatten().map(|n| n.stock.m).sum()
+    }
+
+    pub fn spend_minerals(&mut self, cost: f32) -> bool {
+        if self.total_minerals() + 1e-4 < cost {
+            return false;
+        }
+        let mut rem = cost;
+        for slot in &mut self.nodes {
+            if rem <= 1e-4 {
+                break;
+            }
+            if let Some(n) = slot {
+                let take = n.stock.m.min(rem);
+                n.stock.m -= take;
+                rem -= take;
+            }
+        }
+        true
+    }
+
+    pub fn calcify_edge(&mut self, edge_idx: usize, cost_m: f32) -> Result<(), &'static str> {
+        let Some(edge) = self.edges.get(edge_idx) else {
+            return Err("Arista inexistente");
+        };
+        if edge.is_calcified {
+            return Err("Esta hifa ya esta calcificada");
+        }
+        if !self.spend_minerals(cost_m) {
+            return Err("Minerales (M) insuficientes para calcificar");
+        }
+        let edge = &mut self.edges[edge_idx];
+        edge.is_calcified = true;
+        edge.diameter = edge.diameter.max(1.30);
+        edge.leak_accum = 0.0;
+        Ok(())
+    }
+
+    pub fn toggle_valve(&mut self, node_idx: usize) -> Option<bool> {
+        let node = self.nodes.get_mut(node_idx)?.as_mut()?;
+        if node.kind != NodeKind::Valvula {
+            return None;
+        }
+        node.valve_manual_closed = !node.valve_manual_closed;
+        node.valve_closed = node.valve_manual_closed;
+        Some(node.valve_closed)
     }
 
     /// Descuenta costo en Nitrogeno de la red comenzando por el nodo origen y la Raiz.
@@ -435,11 +557,14 @@ impl MycelialNetwork {
                         | NodeKind::Extractor { .. }
                         | NodeKind::Esclerocio
                         | NodeKind::CorazonOsmotico
+                        | NodeKind::Valvula
+                        | NodeKind::Carnivoro
                 )
             {
                 recycled_stock.w += node.stock.w;
                 recycled_stock.n += node.stock.n;
                 recycled_stock.c += node.stock.c;
+                recycled_stock.m += node.stock.m;
                 self.nodes[idx] = None;
             }
         }
@@ -447,6 +572,7 @@ impl MycelialNetwork {
             root.stock.w += recycled_stock.w;
             root.stock.n += recycled_stock.n;
             root.stock.c += recycled_stock.c;
+            root.stock.m += recycled_stock.m;
         }
 
         Some(refund)
@@ -487,7 +613,7 @@ impl MycelialNetwork {
         best.map(|(idx, _)| idx)
     }
 
-    /// Evoluciona un nodo `Union` existente a `Esclerocio` o `CorazonOsmotico`.
+    /// Evoluciona un nodo `Union` existente a un organo especializado.
     pub fn upgrade_union_node(
         &mut self,
         node_idx: usize,
@@ -497,6 +623,8 @@ impl MycelialNetwork {
         let extra_n = match target_kind {
             NodeKind::Esclerocio => balance.organs.esclerocio_extra_n,
             NodeKind::CorazonOsmotico => balance.organs.osmotico_extra_n,
+            NodeKind::Valvula => balance.organs.valvula_extra_n,
+            NodeKind::Carnivoro => balance.organs.carnivoro_extra_n,
             _ => return Err("Organo no valido"),
         };
         let Some(Some(node)) = self.nodes.get(node_idx) else {
@@ -513,26 +641,42 @@ impl MycelialNetwork {
             node_mut.volume = match target_kind {
                 NodeKind::Esclerocio => balance.organs.esclerocio_volume,
                 NodeKind::CorazonOsmotico => 18.0,
+                NodeKind::Valvula => 10.0,
+                NodeKind::Carnivoro => 14.0,
                 _ => node_mut.volume,
             };
         }
         Ok(())
     }
 
-    /// Paso determinista completo (usa Primavera por defecto en tests unitarios sin SeasonState).
+    /// Paso determinista completo (usa Primavera y genetica estandar en tests sin recursos extra).
     #[allow(dead_code)]
     pub fn step(&mut self, dt: f32, balance: &Balance, soil: &mut SoilGrid) {
         let default_season = SeasonState::default();
-        self.step_with_season(dt, balance, soil, &default_season);
+        let default_genetics = GeneticsState::default();
+        self.step_with_season_and_genetics(dt, balance, soil, &default_season, &default_genetics);
     }
 
-    /// Paso determinista completo de simulacion (FixedUpdate a 30 Hz), complejidad O(|V| + |E|).
+    #[allow(dead_code)]
     pub fn step_with_season(
         &mut self,
         dt: f32,
         balance: &Balance,
         soil: &mut SoilGrid,
         season: &SeasonState,
+    ) {
+        let default_genetics = GeneticsState::default();
+        self.step_with_season_and_genetics(dt, balance, soil, season, &default_genetics);
+    }
+
+    /// Paso determinista completo de simulacion (FixedUpdate a 30 Hz), complejidad O(|V| + |E|).
+    pub fn step_with_season_and_genetics(
+        &mut self,
+        dt: f32,
+        balance: &Balance,
+        soil: &mut SoilGrid,
+        season: &SeasonState,
+        genetics: &GeneticsState,
     ) {
         if dt <= 0.0 {
             return;
@@ -544,8 +688,9 @@ impl MycelialNetwork {
 
         let mut c_produced_tick = 0.0;
         let mut c_upkeep_tick = 0.0;
+        let esclerocio_gen_mult = genetics.esclerocio_cap_mult();
 
-        // 1. Subsidio basal Zero-Softlock en Raiz + Extraccion/Bombeo alimentados por Glucosa (C)
+        // 1. Subsidio basal Zero-Softlock en Raiz + Extraccion/Bombeo/Organos
         for slot in &mut self.nodes {
             let Some(node) = slot else { continue };
             match node.kind {
@@ -571,8 +716,9 @@ impl MycelialNetwork {
                         };
                         node.power_efficiency = eff;
 
-                        let req_w = balance.extraction.rate_w * eff * dt;
-                        let req_n = balance.extraction.rate_n * eff * dt;
+                        let req_w = balance.extraction.rate_w * eff * genetics.water_extract_mult() * dt;
+                        let req_n = balance.extraction.rate_n * eff * genetics.nitrogen_extract_mult() * dt;
+                        let req_m = balance.extraction.rate_m * eff * genetics.mineral_extract_mult() * dt;
                         let trickle = balance.extraction.deposit_min_trickle_ratio;
                         let kind = soil.deposits.get(deposit_idx).map(|d| d.kind);
                         match kind {
@@ -585,6 +731,11 @@ impl MycelialNetwork {
                                 let room = (balance.extraction.node_capacity_n - node.stock.n).max(0.0);
                                 let (_, got) = soil.extract_from_deposit(deposit_idx, req_n.min(room), trickle);
                                 node.stock.n += got;
+                            }
+                            Some(DepositKind::Minerals) => {
+                                let room = (balance.extraction.node_capacity_m - node.stock.m).max(0.0);
+                                let (_, got) = soil.extract_from_deposit(deposit_idx, req_m.min(room), trickle);
+                                node.stock.m += got;
                             }
                             None => {}
                         }
@@ -608,21 +759,37 @@ impl MycelialNetwork {
                     }
                 }
                 NodeKind::Esclerocio => {
-                    let mult = balance.organs.esclerocio_cap_mult.max(1.0);
+                    let mult = balance.organs.esclerocio_cap_mult.max(1.0) * esclerocio_gen_mult;
                     node.stock.w = node.stock.w.min(balance.extraction.node_capacity_w * mult);
                     node.stock.n = node.stock.n.min(balance.extraction.node_capacity_n * mult);
                     node.stock.c = node.stock.c.min(balance.extraction.node_capacity_c * mult);
+                    node.stock.m = node.stock.m.min(balance.extraction.node_capacity_m * mult);
                     node.power_efficiency = 1.0;
                 }
-                NodeKind::Union | NodeKind::Arbol { .. } => {
+                NodeKind::ArbolMadre => {
+                    // Consume W + N + M que arribe al santuario para despertar al Arbol Madre
+                    let w_in = (node.stock.w * 0.25).min(6.0);
+                    let n_in = (node.stock.n * 0.25).min(6.0);
+                    let m_in = (node.stock.m * 0.30).min(4.0);
+                    let combo = w_in.min(n_in).min(m_in * 1.5);
+                    if combo > 0.05 && self.mother_awakening < 100.0 {
+                        node.stock.w = (node.stock.w - w_in * dt).max(0.0);
+                        node.stock.n = (node.stock.n - n_in * dt).max(0.0);
+                        node.stock.m = (node.stock.m - m_in * dt).max(0.0);
+                        let gain = (combo / (combo + 2.0)) * balance.prestige.mother_tree_awake_rate * dt;
+                        self.mother_awakening = (self.mother_awakening + gain).clamp(0.0, 100.0);
+                    }
+                    node.power_efficiency = 1.0;
+                }
+                NodeKind::Union | NodeKind::Arbol { .. } | NodeKind::Valvula | NodeKind::Carnivoro => {
                     node.power_efficiency = 1.0;
                 }
             }
         }
 
-        // 2. Trueque micorrizico en arboles (Michaelis-Menten + modulacion estacional + hojarasca)
-        let c_max_mult = season.current.c_max_multiplier(balance);
-        let litter_mult = season.current.litter_multiplier(balance);
+        // 2. Trueque micorrizico en arboles (Michaelis-Menten + modulacion estacional + genetica + hojarasca)
+        let c_max_mult = season.current.c_max_multiplier(balance) * genetics.tree_c_max_mult();
+        let litter_mult = season.current.litter_multiplier(balance) * genetics.litter_mult();
 
         for tree in &mut self.trees {
             let Some(Some(node)) = self.nodes.get_mut(tree.node_idx) else {
@@ -630,7 +797,6 @@ impl MycelialNetwork {
             };
             let tree_x = node.pos.x;
 
-            // Evaporacion superficial en verano
             if season.current == Season::Summer {
                 let evap = (balance.seasons.summer_evap_per_sec * dt).min(node.stock.w);
                 node.stock.w -= evap;
@@ -685,18 +851,58 @@ impl MycelialNetwork {
             }
         }
 
-        // 3. Flujo por presion y Poiseuille acotado con conservacion estricta de masa
-        self.step_resource_channel(dt, balance, ResourceKind::Water);
-        self.step_resource_channel(dt, balance, ResourceKind::Nitrogen);
-        self.step_resource_channel(dt, balance, ResourceKind::Glucose);
+        // 2b. Valvulas septales: cierre automatico si hay nematodo cerca
+        let valve_r = balance.organs.valvula_close_radius_px;
+        for slot in &mut self.nodes {
+            let Some(node) = slot else { continue };
+            if node.kind == NodeKind::Valvula {
+                let pest_near = self
+                    .nematodes
+                    .iter()
+                    .any(|nem| nem.pos.distance(node.pos) <= valve_r);
+                node.valve_closed = node.valve_manual_closed || pest_near;
+            }
+        }
 
-        // 4. Auto-refuerzo Physarum + Mantenimiento Kleiber + Hibernacion sin game over
+        // 3. Flujo por presion y Poiseuille acotado con conservacion estricta de masa (4 recursos)
+        self.step_resource_channel_with_genetics(dt, balance, ResourceKind::Water, genetics);
+        self.step_resource_channel_with_genetics(dt, balance, ResourceKind::Nitrogen, genetics);
+        self.step_resource_channel_with_genetics(dt, balance, ResourceKind::Glucose, genetics);
+        self.step_resource_channel_with_genetics(dt, balance, ResourceKind::Minerals, genetics);
+
+        // 4. Auto-refuerzo Physarum + Mantenimiento Kleiber + Fugas por sobrepresion + Hibernacion
         let mut active_incident = vec![0usize; self.nodes.len()];
         let mut total_incident = vec![0usize; self.nodes.len()];
+        let mut spawned_leak_sites: Vec<(usize, Vec2)> = Vec::new();
+
+        let cq_eff = balance.flow.c_q * genetics.cq_mult();
+        let d_max_eff = balance.physarum.d_max * genetics.d_max_mult();
+        let alpha_eff = balance.physarum.alpha * genetics.physarum_alpha_mult();
+        let kleiber_eff = balance.metabolism.kleiber_k_m * genetics.kleiber_mult();
 
         for edge in &mut self.edges {
             total_incident[edge.u] += 1;
             total_incident[edge.v] += 1;
+
+            let valve_blocked = self.nodes[edge.u]
+                .as_ref()
+                .map(|n| n.valve_closed)
+                .unwrap_or(false)
+                || self.nodes[edge.v]
+                    .as_ref()
+                    .map(|n| n.valve_closed)
+                    .unwrap_or(false);
+
+            if valve_blocked {
+                edge.flow = 0.0;
+                edge.flow_w = 0.0;
+                edge.flow_n = 0.0;
+                edge.flow_c = 0.0;
+                edge.flow_m = 0.0;
+                active_incident[edge.u] += 1;
+                active_incident[edge.v] += 1;
+                continue;
+            }
 
             let c_u = self.nodes[edge.u].as_ref().map(|n| n.stock.c).unwrap_or(0.0);
             let c_v = self.nodes[edge.v].as_ref().map(|n| n.stock.c).unwrap_or(0.0);
@@ -706,8 +912,8 @@ impl MycelialNetwork {
                 edge.flow_w = 0.0;
                 edge.flow_n = 0.0;
                 edge.flow_c = 0.0;
+                edge.flow_m = 0.0;
 
-                // Despertar automatico cuando se restaura la presion de Glucosa en algun extremo
                 if c_u >= balance.metabolism.wake_c_threshold
                     || c_v >= balance.metabolism.wake_c_threshold
                 {
@@ -718,11 +924,14 @@ impl MycelialNetwork {
                 }
             }
 
-            // Determinar recurso dominante para el shader HDR
             let aw = edge.flow_w.abs();
             let an = edge.flow_n.abs();
             let ac = edge.flow_c.abs();
-            if ac >= aw && ac >= an && ac > 0.01 {
+            let am = edge.flow_m.abs();
+            if am >= ac && am >= aw && am >= an && am > 0.01 {
+                edge.dominant = ResourceKind::Minerals;
+                edge.flow = edge.flow_m;
+            } else if ac >= aw && ac >= an && ac > 0.01 {
                 edge.dominant = ResourceKind::Glucose;
                 edge.flow = edge.flow_c;
             } else if an >= aw && an > 0.01 {
@@ -733,22 +942,38 @@ impl MycelialNetwork {
                 edge.flow = edge.flow_w;
             }
 
-            // Physarum: el caudal total engrosa autopistas activas y atrofia las ociosas
-            let abs_total_flow = aw + an + ac;
+            let abs_total_flow = aw + an + ac + am;
+            let d_floor = if edge.is_calcified {
+                balance.physarum.d_min.max(1.30)
+            } else {
+                balance.physarum.d_min
+            };
             edge.diameter = physarum_diameter_step(
                 edge.diameter,
                 abs_total_flow,
                 dt,
-                balance.physarum.alpha,
+                alpha_eff,
                 balance.physarum.k_half,
                 balance.physarum.mu,
-                balance.physarum.d_min,
-                balance.physarum.d_max,
+                d_floor,
+                d_max_eff,
                 edge.is_calcified,
             );
 
-            // Mantenimiento metabolico sublineal (Ley de Kleiber)
-            let upkeep_cost = kleiber_upkeep(edge.length, edge.diameter, balance.metabolism.kleiber_k_m) * dt;
+            // Sobrepresion en aristas sin calcificar -> fugas de C que atraen nematodos
+            let q_cap = cq_eff * edge.diameter * edge.diameter;
+            if !edge.is_calcified && q_cap > 0.1 && abs_total_flow > balance.pests.overpressure_flow_ratio * q_cap {
+                edge.leak_accum += dt;
+                if edge.leak_accum >= balance.pests.leak_threshold {
+                    edge.leak_accum = 0.0;
+                    let mid = eval_cubic_bezier(edge.control_points_bezier, 0.5);
+                    spawned_leak_sites.push((edge.u, mid));
+                }
+            } else {
+                edge.leak_accum = (edge.leak_accum - dt * 0.5).max(0.0);
+            }
+
+            let upkeep_cost = kleiber_upkeep(edge.length, edge.diameter, kleiber_eff) * dt;
             let avail_total = c_u + c_v;
             if avail_total >= upkeep_cost {
                 let take_u = (upkeep_cost * 0.5).min(c_u);
@@ -766,7 +991,6 @@ impl MycelialNetwork {
                 active_incident[edge.u] += 1;
                 active_incident[edge.v] += 1;
             } else {
-                // Sin suficiente C: consumir lo poco disponible y avanzar temporizador a hibernacion
                 if let Some(nu) = self.nodes[edge.u].as_mut() {
                     c_upkeep_tick += nu.stock.c;
                     nu.stock.c = 0.0;
@@ -782,6 +1006,7 @@ impl MycelialNetwork {
                     edge.flow_w = 0.0;
                     edge.flow_n = 0.0;
                     edge.flow_c = 0.0;
+                    edge.flow_m = 0.0;
                 } else {
                     active_incident[edge.u] += 1;
                     active_incident[edge.v] += 1;
@@ -789,20 +1014,122 @@ impl MycelialNetwork {
             }
         }
 
-        // Actualizar estado hibernado y presion visual de nodos
+        // 5. Generar nematodos desde fugas + movimiento/drenaje + digestion por Hongos Carnivoros
+        for (target_node, pos) in spawned_leak_sites {
+            if self.nematodes.len() < balance.pests.max_nematodes {
+                let id = self.next_nematode_id;
+                self.next_nematode_id += 1;
+                self.nematodes.push(Nematode {
+                    id,
+                    pos,
+                    target_node,
+                    trapped_by: None,
+                    digest_progress: 0.0,
+                });
+                self.recent_pest_spawned = Some(pos);
+            }
+        }
+
+        self.step_nematodes(dt, balance, genetics);
+
         for (i, slot) in self.nodes.iter_mut().enumerate() {
             let Some(node) = slot else { continue };
-            node.hibernated =
-                node.kind != NodeKind::Raiz && total_incident[i] > 0 && active_incident[i] == 0;
-            let total_s = node.stock.w + node.stock.n + node.stock.c;
+            node.hibernated = node.kind != NodeKind::Raiz
+                && node.kind != NodeKind::ArbolMadre
+                && total_incident[i] > 0
+                && active_incident[i] == 0;
+            let total_s = node.stock.w + node.stock.n + node.stock.c + node.stock.m;
             node.pressure_visual = (total_s / (node.volume * 12.0)).clamp(0.0, 1.5);
         }
 
         self.refresh_telemetry(dt, c_produced_tick / dt, c_upkeep_tick / dt);
     }
 
+    pub fn step_nematodes(&mut self, dt: f32, balance: &Balance, genetics: &GeneticsState) {
+        let carn_radius = balance.organs.carnivoro_radius_px * genetics.carnivoro_radius_mult();
+        let carn_reward = balance.organs.carnivoro_reward_n * genetics.carnivoro_yield_mult();
+        let digest_secs = balance.organs.carnivoro_digest_secs.max(0.2);
+
+        let carnivoros: Vec<(usize, Vec2)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().filter(|n| n.kind == NodeKind::Carnivoro && !n.hibernated).map(|n| (i, n.pos)))
+            .collect();
+
+        let mut i = 0;
+        while i < self.nematodes.len() {
+            let mut remove_me = false;
+
+            // Buscar Hongo Carnivoro en rango si aun no esta atrapado
+            if self.nematodes[i].trapped_by.is_none() {
+                if let Some((ci, _)) = carnivoros
+                    .iter()
+                    .find(|(_, cpos)| cpos.distance(self.nematodes[i].pos) <= carn_radius)
+                {
+                    self.nematodes[i].trapped_by = Some(*ci);
+                }
+            }
+
+            if let Some(ci) = self.nematodes[i].trapped_by {
+                if let Some(Some(cnode)) = self.nodes.get_mut(ci) {
+                    let cpos = cnode.pos;
+                    let dir = cpos - self.nematodes[i].pos;
+                    let dist = dir.length();
+                    if dist > 4.0 {
+                        self.nematodes[i].pos += (dir / dist) * (balance.pests.nematode_speed_px * 1.8 * dt).min(dist);
+                    }
+                    self.nematodes[i].digest_progress += dt / digest_secs;
+                    if self.nematodes[i].digest_progress >= 1.0 {
+                        cnode.stock.n = (cnode.stock.n + carn_reward).min(balance.extraction.node_capacity_n);
+                        self.recent_digested_positions.push(cpos);
+                        remove_me = true;
+                    }
+                } else {
+                    self.nematodes[i].trapped_by = None;
+                }
+            } else {
+                // Avanzar hacia el nodo objetivo y drenar Glucosa (si el nodo queda aislado/seco, la plaga muere)
+                let tgt_idx = self.nematodes[i].target_node;
+                if let Some(Some(tnode)) = self.nodes.get_mut(tgt_idx) {
+                    let dir = tnode.pos - self.nematodes[i].pos;
+                    let dist = dir.length();
+                    if dist > 14.0 {
+                        self.nematodes[i].pos += (dir / dist) * (balance.pests.nematode_speed_px * dt).min(dist);
+                    } else if tnode.stock.c > 0.05 {
+                        let drain = (balance.pests.nematode_drain_c_per_sec * dt).min(tnode.stock.c);
+                        tnode.stock.c -= drain;
+                    } else {
+                        // Aislado sin C (por valvula septal): la plaga se disipa sola
+                        remove_me = true;
+                    }
+                } else {
+                    remove_me = true;
+                }
+            }
+
+            if remove_me {
+                self.nematodes.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Resuelve transporte para un canal de recurso garantizando conservacion estricta de masa.
+    #[allow(dead_code)]
     pub fn step_resource_channel(&mut self, dt: f32, balance: &Balance, kind: ResourceKind) {
+        let default_genetics = GeneticsState::default();
+        self.step_resource_channel_with_genetics(dt, balance, kind, &default_genetics);
+    }
+
+    pub fn step_resource_channel_with_genetics(
+        &mut self,
+        dt: f32,
+        balance: &Balance,
+        kind: ResourceKind,
+        genetics: &GeneticsState,
+    ) {
         let n_nodes = self.nodes.len();
         let n_edges = self.edges.len();
         if n_edges == 0 {
@@ -811,6 +1138,8 @@ impl MycelialNetwork {
 
         let mut desired = vec![0.0_f32; n_edges];
         let mut outgoing = vec![0.0_f32; n_nodes];
+        let cq_eff = balance.flow.c_q * genetics.cq_mult();
+        let pump_mult = genetics.extractor_pump_mult();
 
         for (ei, edge) in self.edges.iter().enumerate() {
             if edge.hibernated {
@@ -819,37 +1148,44 @@ impl MycelialNetwork {
             let (Some(nu), Some(nv)) = (&self.nodes[edge.u], &self.nodes[edge.v]) else {
                 continue;
             };
+            if nu.valve_closed || nv.valve_closed {
+                continue;
+            }
 
             let (p_u, p_v, s_u, s_v) = match kind {
                 ResourceKind::Water => {
-                    let pump_u = pump_for_node(nu, balance, ResourceKind::Water);
-                    let pump_v = pump_for_node(nv, balance, ResourceKind::Water);
+                    let pump_u = pump_for_node(nu, balance, ResourceKind::Water, pump_mult);
+                    let pump_v = pump_for_node(nv, balance, ResourceKind::Water, pump_mult);
                     let pu = nodal_pressure(nu.stock.w, nu.volume, pump_u, nu.depth, balance.flow.rho_g);
                     let pv = nodal_pressure(nv.stock.w, nv.volume, pump_v, nv.depth, balance.flow.rho_g);
                     (pu, pv, nu.stock.w, nv.stock.w)
                 }
                 ResourceKind::Nitrogen => {
-                    // Reserva protegida en Raiz: solo fluye hacia afuera el excedente sobre root_protected_n_reserve
                     let n_u = transferable_nitrogen(nu, balance);
                     let n_v = transferable_nitrogen(nv, balance);
-                    // El agua aporta presion turgente para elevar Nitrogeno contra gravedad
                     let turgor_u = (nu.stock.w / nu.volume) * balance.flow.w_turgor_boost;
                     let turgor_v = (nv.stock.w / nv.volume) * balance.flow.w_turgor_boost;
-                    let pump_u = pump_for_node(nu, balance, ResourceKind::Nitrogen) + turgor_u;
-                    let pump_v = pump_for_node(nv, balance, ResourceKind::Nitrogen) + turgor_v;
+                    let pump_u = pump_for_node(nu, balance, ResourceKind::Nitrogen, pump_mult) + turgor_u;
+                    let pump_v = pump_for_node(nv, balance, ResourceKind::Nitrogen, pump_mult) + turgor_v;
                     let pu = nodal_pressure(n_u, nu.volume, pump_u, nu.depth, balance.flow.rho_g);
                     let pv = nodal_pressure(n_v, nv.volume, pump_v, nv.depth, balance.flow.rho_g);
                     (pu, pv, n_u, n_v)
                 }
                 ResourceKind::Glucose => {
                     let g_c = balance.flow.rho_g * balance.flow.c_gravity_factor;
-                    let pump_u = pump_for_node(nu, balance, ResourceKind::Glucose);
-                    let pump_v = pump_for_node(nv, balance, ResourceKind::Glucose);
+                    let pump_u = pump_for_node(nu, balance, ResourceKind::Glucose, pump_mult);
+                    let pump_v = pump_for_node(nv, balance, ResourceKind::Glucose, pump_mult);
                     let pu = nodal_pressure(nu.stock.c, nu.volume, pump_u, nu.depth, g_c);
                     let pv = nodal_pressure(nv.stock.c, nv.volume, pump_v, nv.depth, g_c);
                     (pu, pv, nu.stock.c, nv.stock.c)
                 }
-                ResourceKind::Minerals => (0.0, 0.0, 0.0, 0.0),
+                ResourceKind::Minerals => {
+                    let pump_u = pump_for_node(nu, balance, ResourceKind::Minerals, pump_mult);
+                    let pump_v = pump_for_node(nv, balance, ResourceKind::Minerals, pump_mult);
+                    let pu = nodal_pressure(nu.stock.m, nu.volume, pump_u, nu.depth, balance.flow.rho_g * 1.10);
+                    let pv = nodal_pressure(nv.stock.m, nv.volume, pump_v, nv.depth, balance.flow.rho_g * 1.10);
+                    (pu, pv, nu.stock.m, nv.stock.m)
+                }
             };
 
             let q = poiseuille_flow(
@@ -858,10 +1194,9 @@ impl MycelialNetwork {
                 edge.diameter,
                 edge.length,
                 balance.flow.k_f,
-                balance.flow.c_q,
+                cq_eff,
             );
 
-            // Limite de estabilidad numerica para evitar oscilacion cuando k_f es alto
             let eq_limit = ((p_u - p_v).abs() / (1.0 / nu.volume.max(1e-4) + 1.0 / nv.volume.max(1e-4))) * 0.48;
             let raw_delta = q * dt;
             let clamped = if raw_delta > 0.0 {
@@ -888,7 +1223,7 @@ impl MycelialNetwork {
                     ResourceKind::Water => node.stock.w,
                     ResourceKind::Nitrogen => transferable_nitrogen(node, balance),
                     ResourceKind::Glucose => node.stock.c,
-                    ResourceKind::Minerals => 0.0,
+                    ResourceKind::Minerals => node.stock.m,
                 };
                 if out_sum > avail {
                     scale[ni] = (avail / out_sum).clamp(0.0, 1.0);
@@ -933,7 +1268,14 @@ impl MycelialNetwork {
                             nv.stock.c += actual;
                         }
                     }
-                    ResourceKind::Minerals => {}
+                    ResourceKind::Minerals => {
+                        if let Some(nu) = self.nodes[edge.u].as_mut() {
+                            nu.stock.m -= actual;
+                        }
+                        if let Some(nv) = self.nodes[edge.v].as_mut() {
+                            nv.stock.m += actual;
+                        }
+                    }
                 }
             }
 
@@ -942,7 +1284,7 @@ impl MycelialNetwork {
                 ResourceKind::Water => edge.flow_w = flow_rate,
                 ResourceKind::Nitrogen => edge.flow_n = flow_rate,
                 ResourceKind::Glucose => edge.flow_c = flow_rate,
-                ResourceKind::Minerals => {}
+                ResourceKind::Minerals => edge.flow_m = flow_rate,
             }
         }
     }
@@ -951,10 +1293,12 @@ impl MycelialNetwork {
         let mut w = 0.0;
         let mut n = 0.0;
         let mut c = 0.0;
+        let mut m = 0.0;
         for node in self.nodes.iter().flatten() {
             w += node.stock.w;
             n += node.stock.n;
             c += node.stock.c;
+            m += node.stock.m;
         }
 
         if dt > 0.0 {
@@ -962,9 +1306,11 @@ impl MycelialNetwork {
             let rw = (w - self.telemetry.total_w) / dt;
             let rn = (n - self.telemetry.total_n) / dt;
             let rc = (c - self.telemetry.total_c) / dt;
+            let rm = (m - self.telemetry.total_m) / dt;
             self.telemetry.rate_w += (rw - self.telemetry.rate_w) * alpha;
             self.telemetry.rate_n += (rn - self.telemetry.rate_n) * alpha;
             self.telemetry.rate_c += (rc - self.telemetry.rate_c) * alpha;
+            self.telemetry.rate_m += (rm - self.telemetry.rate_m) * alpha;
             self.telemetry.c_prod_rate += (c_prod - self.telemetry.c_prod_rate) * alpha;
             self.telemetry.c_upkeep_rate += (c_upkeep - self.telemetry.c_upkeep_rate) * alpha;
         }
@@ -972,6 +1318,7 @@ impl MycelialNetwork {
         self.telemetry.total_w = w;
         self.telemetry.total_n = n;
         self.telemetry.total_c = c;
+        self.telemetry.total_m = m;
 
         let mut active = 0usize;
         let mut hib = 0usize;
@@ -1012,15 +1359,22 @@ fn transferable_nitrogen(node: &NetworkNode, balance: &Balance) -> f32 {
     }
 }
 
-fn pump_for_node(node: &NetworkNode, balance: &Balance, kind: ResourceKind) -> f32 {
+fn pump_for_node(
+    node: &NetworkNode,
+    balance: &Balance,
+    kind: ResourceKind,
+    extractor_pump_mult: f32,
+) -> f32 {
     match (node.kind, kind) {
         (NodeKind::Raiz, _) => balance.flow.root_pump,
-        (NodeKind::Extractor { .. }, ResourceKind::Water | ResourceKind::Nitrogen) => {
-            balance.flow.extractor_pump * node.power_efficiency.clamp(0.15, 1.0)
-        }
-        (NodeKind::CorazonOsmotico, ResourceKind::Water | ResourceKind::Nitrogen) => {
-            balance.organs.osmotico_pump * node.power_efficiency.clamp(0.15, 1.0)
-        }
+        (
+            NodeKind::Extractor { .. },
+            ResourceKind::Water | ResourceKind::Nitrogen | ResourceKind::Minerals,
+        ) => balance.flow.extractor_pump * extractor_pump_mult * node.power_efficiency.clamp(0.15, 1.0),
+        (
+            NodeKind::CorazonOsmotico,
+            ResourceKind::Water | ResourceKind::Nitrogen | ResourceKind::Minerals,
+        ) => balance.organs.osmotico_pump * node.power_efficiency.clamp(0.15, 1.0),
         (NodeKind::Arbol { .. }, ResourceKind::Glucose) => balance.flow.root_pump * 0.9,
         _ => 0.0,
     }
@@ -1041,17 +1395,18 @@ pub fn bezier_arc_length(pts: [Vec2; 4]) -> f32 {
 pub fn network_fixed_update_system(
     time: Res<Time<Fixed>>,
     balance: Res<Balance>,
+    genetics: Res<GeneticsState>,
     mut network: ResMut<MycelialNetwork>,
     mut soil: ResMut<SoilGrid>,
     mut season: ResMut<SeasonState>,
 ) {
     let dt = time.delta_secs();
-    network.step_with_season(dt, &balance, &mut soil, &season);
+    network.step_with_season_and_genetics(dt, &balance, &mut soil, &season, &genetics);
     let total_flow: f32 = network
         .edges
         .iter()
         .filter(|e| !e.hibernated)
-        .map(|e| e.flow_w.abs() + e.flow_n.abs() + e.flow_c.abs())
+        .map(|e| e.flow_w.abs() + e.flow_n.abs() + e.flow_c.abs() + e.flow_m.abs())
         .sum();
     season.advance(dt, total_flow, network.telemetry.active_edges);
 }
@@ -1069,10 +1424,16 @@ mod tests {
             nodes: Vec::new(),
             edges: Vec::new(),
             trees: Vec::new(),
+            nematodes: Vec::new(),
             root_idx: 0,
+            mother_tree_idx: 0,
+            mother_awakening: 0.0,
             next_node_id: 1,
             next_edge_id: 1,
+            next_nematode_id: 1,
             telemetry: NetworkTelemetry::default(),
+            recent_pest_spawned: None,
+            recent_digested_positions: Vec::new(),
         };
         let a = net.add_node(Vec2::new(0.0, 200.0), NodeKind::Union, stock_a, 10.0, 64.0);
         let b = net.add_node(Vec2::new(128.0, 200.0), NodeKind::Union, stock_b, 12.0, 64.0);
@@ -1311,5 +1672,96 @@ mod tests {
             summer_c_out > winter_c_out * 10.0,
             "Verano ({summer_c_out}) debe producir mucho mas C que Invierno ({winter_c_out})"
         );
+    }
+
+    #[test]
+    fn test_minerals_mass_conservation_and_calcify() {
+        let balance = Balance::default();
+        let mut net = make_two_node_network(
+            Stock::new_with_m(10.0, 20.0, 30.0, 40.0),
+            Stock::new_with_m(10.0, 20.0, 30.0, 2.0),
+            1.0,
+            2.0,
+        );
+        let init_m = net.total_minerals();
+        for _ in 0..90 {
+            net.step_resource_channel(1.0 / 30.0, &balance, ResourceKind::Minerals);
+        }
+        let end_m = net.total_minerals();
+        assert!((init_m - end_m).abs() < 1e-4, "M no conservada: {init_m} vs {end_m}");
+        assert!(net.nodes[1].as_ref().unwrap().stock.m > 6.0);
+
+        assert!(net.calcify_edge(0, balance.organs.calcify_cost_m).is_ok());
+        assert!(net.edges[0].is_calcified);
+        assert!(net.edges[0].diameter >= 1.30);
+    }
+
+    #[test]
+    fn test_rock_pierce_only_with_litofaga() {
+        let soil = SoilGrid::generate();
+        // Buscar celda de roca real en el mapa
+        let rock_pos = (25..95)
+            .flat_map(|gy| (20..130).map(move |gx| (gx, gy)))
+            .map(|(gx, gy)| SoilGrid::cell_center(gx, gy))
+            .find(|&p| soil.cell_at(p).map(|c| c.is_rock).unwrap_or(false))
+            .expect("Debe existir al menos una roca en el mapa");
+
+        let a = rock_pos - Vec2::new(60.0, 0.0);
+        let b = rock_pos + Vec2::new(60.0, 0.0);
+        let pts = [a, a.lerp(b, 0.33), a.lerp(b, 0.67), b];
+
+        let check_std = soil.validate_bezier_with_rock(pts, 64.0, 30.0, 460.0, false, false);
+        let check_lito = soil.validate_bezier_with_rock(pts, 64.0, 30.0, 460.0, false, true);
+
+        let stratum_h = soil
+            .cell_at(rock_pos)
+            .map(|c| c.stratum.hardness().max(1.0))
+            .unwrap_or(1.0);
+        let normal_soil_m = (check_lito.length_px / 64.0) * stratum_h;
+
+        assert!(!check_std.valid, "Cepa estandar no debe atravesar roca dura");
+        assert!(check_lito.valid, "Cepa Litofaga debe poder perforar roca dura");
+        assert!(check_lito.weighted_hardness_meters > normal_soil_m);
+    }
+
+    #[test]
+    fn test_carnivoro_digests_nematode_for_nitrogen() {
+        let balance = Balance::default();
+        let genetics = GeneticsState::default();
+        let mut net = make_two_node_network(
+            Stock::new(10.0, 0.0, 20.0),
+            Stock::new(10.0, 0.0, 20.0),
+            1.0,
+            2.0,
+        );
+        net.nodes[0].as_mut().unwrap().kind = NodeKind::Carnivoro;
+        let cpos = net.nodes[0].as_ref().unwrap().pos;
+
+        net.nematodes.push(Nematode {
+            id: 1,
+            pos: cpos + Vec2::new(30.0, 0.0),
+            target_node: 1,
+            trapped_by: None,
+            digest_progress: 0.0,
+        });
+
+        for _ in 0..90 {
+            net.step_nematodes(1.0 / 30.0, &balance, &genetics);
+        }
+
+        assert!(net.nematodes.is_empty(), "El nematodo debio ser digerido");
+        assert!(
+            (net.nodes[0].as_ref().unwrap().stock.n - balance.organs.carnivoro_reward_n).abs() < 1e-4,
+            "Hongo Carnivoro debio generar +{} N",
+            balance.organs.carnivoro_reward_n
+        );
+    }
+
+    #[test]
+    fn test_forest_succession_formula() {
+        // E_a = floor((24 / 12)^0.65 * (1 + 0.2 * 2) * 1.5) = floor(1.569 * 1.4 * 1.5) = floor(3.295) = 3
+        let ea = forest_succession_essence(24.0, 12.0, 2, 1.5);
+        assert_eq!(ea, 3);
+        assert_eq!(forest_succession_essence(0.0, 12.0, 2, 1.5), 0);
     }
 }

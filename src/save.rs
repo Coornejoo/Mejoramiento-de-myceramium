@@ -5,9 +5,10 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::balance::Balance;
+use crate::genetics::GeneticsState;
 use crate::input::InteractionState;
 use crate::network::{
-    MycelialNetwork, NetworkEdge, NetworkNode, NodeKind, Stock, TreeState,
+    MycelialNetwork, Nematode, NetworkEdge, NetworkNode, NodeKind, Stock, TreeState,
 };
 use crate::render::NetworkRenderCache;
 use crate::seasons::SeasonState;
@@ -76,6 +77,11 @@ impl MilestonesState {
             newly_completed.push("Bombear desde Caliza con Corazon Osmotico");
         }
 
+        if !self.mother_tree_awakened && network.mother_awakening >= 100.0 {
+            self.mother_tree_awakened = true;
+            newly_completed.push("Despertar la Raiz del Arbol Madre (100%)");
+        }
+
         newly_completed
     }
 
@@ -112,12 +118,24 @@ pub struct SaveGame {
     pub nodes: Vec<Option<NetworkNode>>,
     pub edges: Vec<NetworkEdge>,
     pub trees: Vec<TreeState>,
+    #[serde(default)]
+    pub nematodes: Vec<Nematode>,
     pub next_node_id: u32,
     pub next_edge_id: u32,
+    #[serde(default = "default_one")]
+    pub next_nematode_id: u32,
+    #[serde(default)]
+    pub mother_awakening: f32,
     pub deposit_remaining: Vec<f32>,
     pub season: SeasonState,
     pub milestones: MilestonesState,
     pub prestige: PrestigeState,
+    #[serde(default)]
+    pub genetics: GeneticsState,
+}
+
+fn default_one() -> u32 {
+    1
 }
 
 impl SaveGame {
@@ -127,18 +145,23 @@ impl SaveGame {
         season: &SeasonState,
         milestones: &MilestonesState,
         prestige: &PrestigeState,
+        genetics: &GeneticsState,
     ) -> Self {
         Self {
-            version: 1,
+            version: 2,
             nodes: network.nodes.clone(),
             edges: network.edges.clone(),
             trees: network.trees.clone(),
+            nematodes: network.nematodes.clone(),
             next_node_id: network.next_node_id,
             next_edge_id: network.next_edge_id,
+            next_nematode_id: network.next_nematode_id,
+            mother_awakening: network.mother_awakening,
             deposit_remaining: soil.deposits.iter().map(|d| d.remaining).collect(),
             season: season.clone(),
             milestones: milestones.clone(),
             prestige: prestige.clone(),
+            genetics: genetics.clone(),
         }
     }
 
@@ -172,6 +195,7 @@ pub fn apply_save_game(
     season: &mut SeasonState,
     milestones: &mut MilestonesState,
     prestige: &mut PrestigeState,
+    genetics: &mut GeneticsState,
     interaction: &mut InteractionState,
 ) {
     render_cache.clear_all(commands);
@@ -179,13 +203,23 @@ pub fn apply_save_game(
     network.nodes = save.nodes;
     network.edges = save.edges;
     network.trees = save.trees;
+    network.nematodes = save.nematodes;
     network.next_node_id = save.next_node_id.max(1);
     network.next_edge_id = save.next_edge_id.max(1);
+    network.next_nematode_id = save.next_nematode_id.max(1);
+    network.mother_awakening = save.mother_awakening;
     network.root_idx = network
         .nodes
         .iter()
         .position(|s| matches!(s, Some(n) if n.kind == NodeKind::Raiz))
         .unwrap_or(0);
+    network.mother_tree_idx = network
+        .nodes
+        .iter()
+        .position(|s| matches!(s, Some(n) if n.kind == NodeKind::ArbolMadre))
+        .unwrap_or(0);
+    network.recent_pest_spawned = None;
+    network.recent_digested_positions.clear();
 
     for (dep, rem) in soil.deposits.iter_mut().zip(save.deposit_remaining.into_iter()) {
         dep.remaining = rem.clamp(0.0, dep.initial);
@@ -196,6 +230,7 @@ pub fn apply_save_game(
     *season = save.season;
     *milestones = save.milestones;
     *prestige = save.prestige;
+    *genetics = save.genetics;
     interaction.drag = None;
     interaction.hovered_node = None;
     interaction.hovered_edge = None;
@@ -218,11 +253,12 @@ pub fn reset_new_game(
     if prestige.ancestral_essence > 0
         && let Some(Some(root)) = network.nodes.get_mut(network.root_idx)
     {
-        let bonus = (prestige.ancestral_essence as f32) * 3.0;
-        root.stock = Stock::new(
+        let bonus = (prestige.ancestral_essence as f32) * 4.0;
+        root.stock = Stock::new_with_m(
             root.stock.w + bonus,
             root.stock.n + bonus,
             root.stock.c + bonus,
+            (prestige.ancestral_essence as f32) * 1.5,
         );
     }
     *season = SeasonState::from_balance(balance);
@@ -247,12 +283,13 @@ mod tests {
             ancestral_essence: 4,
             generation: 2,
         };
+        let genetics = GeneticsState::default();
 
-        let save = SaveGame::capture(&net, &soil, &season, &milestones, &prestige);
+        let save = SaveGame::capture(&net, &soil, &season, &milestones, &prestige, &genetics);
         let serialized = toml::to_string_pretty(&save).expect("serialize SaveGame");
         let parsed: SaveGame = toml::from_str(&serialized).expect("deserialize SaveGame");
 
-        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.version, 2);
         assert_eq!(parsed.nodes.len(), net.nodes.len());
         assert_eq!(parsed.edges.len(), net.edges.len());
         assert_eq!(parsed.prestige.ancestral_essence, 4);
